@@ -1,0 +1,47 @@
+name: sign
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: build run id holding the unsigned APKs
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sign the release APKs with the permanent key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KS_B64:-}" ] || [ -z "${KS_PASS:-}" ] || [ -z "${KS_ALIAS:-}" ]; then
+            echo "::error::a signing secret is missing - refusing to sign"
+            exit 1
+          fi
+          KS="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$KS"' EXIT
+          printf '%s' "$KS_B64" | base64 -d > "$KS"
+          BT="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -1)"
+          echo "build-tools: $BT"
+          mkdir -p in out
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name apks --dir in
+          ls -l in
+          for f in in/*.apk; do
+            b="$(basename "$f")"
+            "${BT}zipalign" -p -f 4 "$f" "out/$b"
+            "${BT}apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
+              --ks-pass env:KS_PASS --out "out/${b%.apk}-signed.apk" "out/$b"
+            "${BT}apksigner" verify --print-certs "out/${b%.apk}-signed.apk"
+          done
+          TAG="v1.9.12-182-adf1be0"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "Aniyomi 1.9.12 (182) adf1be0 - signed with the permanent Instinct key" --notes "Signed with CN=Aniyomi Instinct, O=loka0000, C=EG. Certificate SHA-256 FA:66:5F:B3:FA:3B:BA:81:E4:31:D7:A9:D7:5B:47:D5:AA:77:43:F2:0C:63:38:C6:BC:43:5F:4C:D2:F6:88:AA"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/*-signed.apk
+          echo "signed files:"; ls -l out/*-signed.apk
