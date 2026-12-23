@@ -221,6 +221,17 @@ private fun countdown(count: Long, days: Boolean): String = when {
 private fun parseDay(date: String): java.time.LocalDate? =
     runCatching { java.time.LocalDate.parse(date.take(10)) }.getOrNull()
 
+/**
+ * Whether [date] is still ahead: a part dated after today has not started yet.
+ *
+ * A catalogue that does not call a part running can still date it, and that date is the whole
+ * difference between a season that has not begun and one whose state was never filled in.
+ */
+private fun isUpcoming(date: String?): Boolean {
+    val day = date?.let { parseDay(it) } ?: return false
+    return day.isAfter(java.time.LocalDate.now())
+}
+
 /** The guide's lines as the strip draws them: the words, and whether the line above is its season. */
 fun List<GuideLine>.asPartLines(): List<PartLineText> =
     map {
@@ -305,6 +316,24 @@ fun rememberGuidePartLines(
     val ordered = picks
         .distinctBy { it.lineKey }
         .sortedWith(compareBy({ it.season }, { it.part }))
+        // One drawn line, whatever the picks behind it: the season, the name and the whole of what
+        // the line says - the count, what has aired of it, the state and both of its dates. Two
+        // picks that agree on all of it are the same line drawn twice, which is the duplicate that
+        // stood one under the other. Two that differ in any of it are two lines, whatever their part
+        // numbers say: the two cours of a season carry the same name and the same count each, and
+        // both were lines he picked. The part number alone was too weak a key - it let the duplicate
+        // through - and the name with the count alone too strong: it took the second cour with it.
+        .distinctBy {
+            listOf(
+                it.season.toString(),
+                it.title.trim().lowercase(),
+                it.episodes?.toString() ?: "",
+                it.aired?.toString() ?: "",
+                it.state,
+                it.startDate ?: "",
+                it.nextAirDate ?: "",
+            ).joinToString("|")
+        }
     // The picks are put into seasons the same way the trackers' own lines are, so a part keeps its
     // real place in its season («the second of three») and is read by the same reader.
     return mergeGuide(emptyList(), ordered).flatMap { season ->
@@ -430,6 +459,12 @@ internal fun partLines(
             val fromTracker = part.aired ?: when (part.state) {
                 AnimeParts.State.FINISHED -> count
                 AnimeParts.State.NOT_YET -> 0
+                // A part whose state the catalogue never set is not a part that has started: a
+                // season dated to begin next month has no next episode to count back from, so the
+                // count fell to an ellipsis and the line read «aired … of 1» for a season that has
+                // aired nothing. Zero is what it has aired, and the date below says when it starts.
+                AnimeParts.State.UNKNOWN ->
+                    if (isUpcoming(part.startDate)) 0 else part.nextEpisode?.let { (it - 1).coerceIn(0, count ?: it) }
                 else -> part.nextEpisode?.let { (it - 1).coerceIn(0, count ?: it) }
             }
             // What the app itself has, when its numbering can be trusted: the parts before this one
@@ -507,8 +542,22 @@ internal fun partLines(
                     // worse than no line.
                     part.nextAirDate?.let { timeLeft(it) }?.let { tails += Tail(it, error = true) }
                 }
-                AnimeParts.State.UNKNOWN ->
-                    part.startDate?.let { start ->
+                // A part the catalogue calls unknown but dates ahead is a part still to come: that
+                // date is the day its next episode lands, so it is drawn as the next episode, with
+                // the wait in red beside it, the way a running part is. It used to read «started
+                // <date>» for a season that had not started at all, and the strip lost the one line
+                // that says when the next episode is.
+                AnimeParts.State.UNKNOWN -> {
+                    val start = part.startDate
+                    if (start != null && isUpcoming(start)) {
+                        tails += Tail(
+                            stringResource(
+                                AYMR.strings.parts_next_episode,
+                                prettyShortDate(start) ?: "…",
+                            ),
+                        )
+                        timeLeft(start)?.let { tails += Tail(it, error = true) }
+                    } else if (start != null) {
                         tails += Tail(
                             stringResource(
                                 AYMR.strings.parts_started,
@@ -516,6 +565,7 @@ internal fun partLines(
                             ),
                         )
                     }
+                }
             }
             lines += PartLineText(
                 buildAnnotatedString {

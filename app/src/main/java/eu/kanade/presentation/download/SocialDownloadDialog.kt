@@ -18,7 +18,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -29,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,22 +40,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import eu.kanade.domain.entries.anime.interactor.EnsureAnimeVideosLibrary
+import eu.kanade.tachiyomi.data.social.SocialDownloadService
 import eu.kanade.tachiyomi.data.social.SocialVideoDownloader
 import eu.kanade.tachiyomi.data.social.SocialVideoInfo
-import eu.kanade.tachiyomi.source.anime.AnimeVideosSource
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import tachiyomi.core.common.i18n.stringResource
-import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.components.material.padding
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import tachiyomi.presentation.core.i18n.stringResource as composableStringResource
 
 /**
@@ -65,9 +56,9 @@ import tachiyomi.presentation.core.i18n.stringResource as composableStringResour
  * «Aniyomi videos» folder with a name taken from the video itself.
  *
  * The link is read while the dialog is open, so the title and the picture of the video are on screen
- * before anything is downloaded, and pressing Download starts the download itself instead of reading
- * the link a second time. The dialog stays usable the whole way: the link can be edited until the
- * download starts, and Cancel stops a download that is already running.
+ * before anything is downloaded, and pressing Download hands the download to a service and closes the
+ * dialog: he goes back to the site he shared from, and the work goes on without this screen. Its
+ * progress is a card in the phone's notification shade, which is also where it is stopped from.
  */
 @Composable
 fun SocialDownloadDialog(
@@ -76,7 +67,6 @@ fun SocialDownloadDialog(
     initialLinks: List<String> = emptyList(),
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     // A share can carry several links: they are kept here so one can be picked instead of only the
     // first one being read.
     val sharedLinks = remember(initialLinks, initialLink) {
@@ -86,12 +76,8 @@ fun SocialDownloadDialog(
 
     var link by remember { mutableStateOf(clipboardText.orEmpty()) }
     var quality by remember { mutableStateOf(SocialVideoDownloader.SocialQuality.Highest) }
-    var running by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf(0f) }
     var reading by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<SocialVideoInfo?>(null) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
     // A link that needs a sign-in is answered with the site's own page, in the app's web view, so the
     // session is real and the download can use it. A retry re-reads the link with that session.
     var signInOpen by remember { mutableStateOf(false) }
@@ -116,53 +102,15 @@ fun SocialDownloadDialog(
     }
 
     val startDownload: () -> Unit = {
-        running = true
-        progress = 0f
-        message = null
-        downloadJob = scope.launch {
-            val sources = Injekt.get<AnimeSourceManager>()
-            val folder = (sources.get(AnimeVideosSource.ID) as? AnimeVideosSource)?.folder()
-            if (folder == null) {
-                message = context.stringResource(AYMR.strings.social_download_failed)
-                running = false
-                return@launch
-            }
-            val name = SocialVideoDownloader.download(
-                context = context,
-                url = link.trim(),
-                quality = quality,
-                folder = folder,
-                knownInfo = details,
-                onProgress = { value, _ ->
-                    scope.launch { progress = value }
-                },
-            )
-            if (name != null) {
-                // The new file belongs on the «Aniyomi videos» shelf straight away.
-                withContext(Dispatchers.IO) {
-                    Injekt.get<EnsureAnimeVideosLibrary>().awaitWithRefresh()
-                }
-            }
-            running = false
-            message = if (name != null) {
-                context.stringResource(AYMR.strings.social_download_done, name)
-            } else {
-                context.stringResource(AYMR.strings.social_download_failed)
-            }
-        }
-    }
-
-    val stopDownload: () -> Unit = {
-        // Only this link's process is stopped: another download running beside it is not his cancel.
-        SocialVideoDownloader.cancel(link.trim())
-        downloadJob?.cancel()
-        downloadJob = null
-        running = false
-        progress = 0f
+        // The download is handed to the service and the dialog closes with it: he goes back to the
+        // site he came from, and the work has to keep going after this screen is gone. What was the
+        // dialog's progress bar is now the card in the phone's notification shade.
+        SocialDownloadService.start(context, link.trim(), quality, details?.title)
+        onDismissRequest()
     }
 
     AlertDialog(
-        onDismissRequest = { if (!running) onDismissRequest() },
+        onDismissRequest = onDismissRequest,
         title = { Text(composableStringResource(AYMR.strings.social_download_title)) },
         text = {
             Column(
@@ -174,7 +122,6 @@ fun SocialDownloadDialog(
                     onValueChange = { link = it },
                     label = { Text(composableStringResource(AYMR.strings.social_download_link)) },
                     singleLine = true,
-                    enabled = !running,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (reading) {
@@ -229,7 +176,6 @@ fun SocialDownloadDialog(
                             FilterChip(
                                 selected = link == shared,
                                 onClick = { link = shared },
-                                enabled = !running,
                                 label = { Text("${index + 1}") },
                             )
                         }
@@ -246,7 +192,6 @@ fun SocialDownloadDialog(
                         FilterChip(
                             selected = quality == option,
                             onClick = { quality = option },
-                            enabled = !running,
                             // The size is what the choice is made on, so it is on the chip itself.
                             label = { Text(option.label(details?.sizes?.get(option.name))) },
                         )
@@ -265,38 +210,21 @@ fun SocialDownloadDialog(
                         },
                     )
                 }
-                if (running) {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = composableStringResource(AYMR.strings.social_download_downloading),
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-                message?.let {
-                    Text(text = it, style = MaterialTheme.typography.bodyMedium)
-                }
-                if (!running) {
-                    TextButton(onClick = { signInOpen = true }) {
-                        Text(composableStringResource(AYMR.strings.social_download_sign_in))
-                    }
+                TextButton(onClick = { signInOpen = true }) {
+                    Text(composableStringResource(AYMR.strings.social_download_sign_in))
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !running && link.isNotBlank(),
+                enabled = link.isNotBlank(),
                 onClick = startDownload,
             ) {
                 Text(composableStringResource(AYMR.strings.social_download_start))
             }
         },
         dismissButton = {
-            // Cancel stays usable while a download runs: the engine is stopped and the file is
-            // thrown away, instead of the dialog being stuck until it finishes.
-            TextButton(onClick = if (running) stopDownload else onDismissRequest) {
+            TextButton(onClick = onDismissRequest) {
                 Text(composableStringResource(MR.strings.action_cancel))
             }
         },

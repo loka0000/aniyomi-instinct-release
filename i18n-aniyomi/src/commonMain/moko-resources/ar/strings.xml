@@ -374,6 +374,7 @@
     <string name="confirm_delete_episodes">هل أنت متأكد من أنك تريد حذف الحلقات المحددة؟</string>
     <string name="also_set_episode_settings_for_library">تنطبق أيضا على جميع الإنميات في مكتبتي</string>
     <string name="no_episodes_error">لم يتم العثور على حلقات</string>
+    <string name="no_episodes_in_source_error">المصدر رد من غير أي حلقات خالص</string>
     <string name="watching">مشاهدة</string>
     <string name="currently_reading">يقرأ حاليا</string>
     <string name="currently_watching">يراقب حاليا</string>

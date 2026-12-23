@@ -40,7 +40,7 @@ jobs:
               --ks-pass env:KS_PASS --out "out/${b%.apk}-signed.apk" "out/$b"
             "${BT}apksigner" verify --print-certs "out/${b%.apk}-signed.apk"
           done
-          TAG="v1.9.12-182-adf1be0"
+          TAG="v1.9.12-182-e3de64e"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "Aniyomi 1.9.12 (182) adf1be0 - signed with the permanent Instinct key" --notes "Signed with CN=Aniyomi Instinct, O=loka0000, C=EG. Certificate SHA-256 FA:66:5F:B3:FA:3B:BA:81:E4:31:D7:A9:D7:5B:47:D5:AA:77:43:F2:0C:63:38:C6:BC:43:5F:4C:D2:F6:88:AA"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/*-signed.apk

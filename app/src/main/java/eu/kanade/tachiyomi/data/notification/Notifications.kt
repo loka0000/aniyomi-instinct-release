@@ -44,6 +44,15 @@ object Notifications {
     const val ID_DOWNLOAD_EPISODE_ERROR = -204
 
     /**
+     * Notification ids used by a download from a link. It runs in its own service and is not one of
+     * the downloader's own rows, so it keeps three ids of its own: the card while it runs, the one
+     * that takes its place when the file is saved, and the error when it is not.
+     */
+    const val ID_SOCIAL_DOWNLOAD_PROGRESS = -205
+    const val ID_SOCIAL_DOWNLOAD_COMPLETE = -206
+    const val ID_SOCIAL_DOWNLOAD_ERROR = -207
+
+    /**
      * Notification channel and ids used by the library updater.
      */
     const val CHANNEL_NEW_CHAPTERS_EPISODES = "new_chapters_episodes_channel"

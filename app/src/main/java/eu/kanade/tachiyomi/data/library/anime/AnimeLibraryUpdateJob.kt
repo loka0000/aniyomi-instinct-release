@@ -314,17 +314,32 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                                             newUpdates.add(anime to newEpisodes.toTypedArray())
                                         }
                                     } catch (e: Throwable) {
-                                        val errorMessage = when (e) {
-                                            is NoEpisodesException -> context.stringResource(
-                                                AYMR.strings.no_episodes_error,
-                                            )
-                                            // failedUpdates will already have the source, don't need to copy it into the message
-                                            is AnimeSourceNotInstalledException -> context.stringResource(
-                                                MR.strings.loader_not_implemented_error,
-                                            )
-                                            else -> e.message
+                                        // A source that answers with no episodes for a series that
+                                        // already has them is not an error. He hides the episodes he
+                                        // has watched and waits for the new ones, so «nothing new»
+                                        // is the ordinary answer to an update of a series he follows,
+                                        // and reporting it as a failure told him every run that
+                                        // something had gone wrong. The answer only counts as an
+                                        // error when the series has no episodes at all: there the
+                                        // source really is returning nothing and he has nothing to
+                                        // watch.
+                                        // No early return here: this runs inside the block that
+                                        // marks the entry as updated, and leaving it early would
+                                        // leave the entry on the progress card and out of the count.
+                                        val nothingNew = e is NoEpisodesException && libraryAnime.totalCount > 0
+                                        if (!nothingNew) {
+                                            val errorMessage = when (e) {
+                                                is NoEpisodesException -> context.stringResource(
+                                                    AYMR.strings.no_episodes_in_source_error,
+                                                )
+                                                // failedUpdates will already have the source, don't need to copy it into the message
+                                                is AnimeSourceNotInstalledException -> context.stringResource(
+                                                    MR.strings.loader_not_implemented_error,
+                                                )
+                                                else -> e.message
+                                            }
+                                            failedUpdates.add(anime to errorMessage)
                                         }
-                                        failedUpdates.add(anime to errorMessage)
                                     }
                                 }
                             }
