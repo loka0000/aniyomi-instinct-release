@@ -149,6 +149,10 @@
     <string name="video_fit_screen">ملائمة للشاشة</string>
     <string name="video_crop_screen">اقتصاص على الشاشة</string>
     <string name="video_stretch_screen">تمديد العرض لتسع الشاشة</string>
+    <string name="video_ratio_16_9">عريض 16:9</string>
+    <string name="video_ratio_4_3">عريض 4:3</string>
+    <string name="video_ratio_9_16">عمودي 9:16</string>
+    <string name="video_ratio_1_1">مربّع 1:1</string>
     <string name="mpv_media_title">%1$s - الحلقة %2$s - %3$s</string>
     <string name="toast_sleep_timer_ended">انتهى مؤقت النوم</string>
     <string name="player_generic_unit_ms">مللي ثانية</string>

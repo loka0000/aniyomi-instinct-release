@@ -956,6 +956,8 @@ class Media3PlayerEngine(context: Context) : PlayerEngine {
                 // of the box and left the other to the video, so neither mode produced a ratio.
                 PlayerEngine.AspectRatioMode.RATIO_16_9,
                 PlayerEngine.AspectRatioMode.RATIO_4_3,
+                PlayerEngine.AspectRatioMode.RATIO_9_16,
+                PlayerEngine.AspectRatioMode.RATIO_1_1,
                 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             }
             // Zero hands the frame back to the video's own ratio.
@@ -965,6 +967,8 @@ class Media3PlayerEngine(context: Context) : PlayerEngine {
                     when (mode) {
                         PlayerEngine.AspectRatioMode.RATIO_16_9 -> 16f / 9f
                         PlayerEngine.AspectRatioMode.RATIO_4_3 -> 4f / 3f
+                        PlayerEngine.AspectRatioMode.RATIO_9_16 -> 9f / 16f
+                        PlayerEngine.AspectRatioMode.RATIO_1_1 -> 1f / 1f
                         else -> 0f
                     },
                 )

@@ -18,11 +18,26 @@ class PlayerPreferences(
     fun continueWatchingExpanded() = preferenceStore.getBoolean("pref_continue_watching_expanded", true)
 
     /**
-     * The episodes he took out of the continue-watching row. The row is a suggestion, and a series
-     * he does not want to carry on with should be able to leave it without touching what he has
-     * watched: this is a list of episode ids the row skips, and the history is not touched.
+     * The old list of episode ids he took out of the continue-watching row.
+     *
+     * Dismissal is per series and carries the history time it was made at, which is
+     * [continueWatchingDismissed]. This one is kept only so it can be cleared: it keyed the row on
+     * one episode, and the row moved to the next episode the moment that one counted as finished,
+     * so the series came back on its own. Nothing reads it any more.
      */
     fun continueWatchingHidden() = preferenceStore.getStringSet("pref_continue_watching_hidden", emptySet())
+
+    /**
+     * The series he took out of the continue-watching row, each with the history time it had when he
+     * took it out: «animeId:seenAt» entries.
+     *
+     * The row skips a series until its newest history line is newer than the time written here, so
+     * the dismissal survives the app being restarted and survives the episode it was made on being
+     * finished - and the series comes back by itself the moment he plays something from it again.
+     * The history itself is never touched.
+     */
+    fun continueWatchingDismissed() =
+        preferenceStore.getStringSet("pref_continue_watching_dismissed", emptySet())
 
     /**
      * The speed kept for one series, or 0 when that series has none of its own. A speed set while

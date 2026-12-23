@@ -32,7 +32,15 @@ class EnumsMigration : Migration {
             remove("gpu_next")
 
             val videoDebanding = Debanding.entries.first { it.ordinal == deband.get() }
-            val aspectState = VideoAspect.entries.first { it.ordinal == playerViewMode.get() }
+            // The stored int is the ordinal of the enum as it stood when this migration was
+            // written - Crop, Fit, Stretch - and that enum has been reordered and grown since.
+            // Reading it against today's enum would land a stored «Crop» on «Fit», so the old
+            // order is spelled out here and the value it named is what is written.
+            val aspectState = when (playerViewMode.get()) {
+                0 -> VideoAspect.Crop
+                2 -> VideoAspect.Stretch
+                else -> VideoAspect.Fit
+            }
 
             preferenceStore.getEnum("pref_video_debanding", Debanding.None).set(videoDebanding)
             preferenceStore.getEnum("pref_player_aspect_state", VideoAspect.Fit).set(aspectState)

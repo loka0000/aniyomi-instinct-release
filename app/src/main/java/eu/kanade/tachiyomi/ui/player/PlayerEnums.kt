@@ -49,10 +49,22 @@ enum class PlayerOrientation(val titleRes: StringResource) {
     SensorLandscape(AYMR.strings.rotation_sensor_landscape),
 }
 
+/**
+ * How the picture is fitted, in the order a single tap on the resize button walks them: the whole
+ * picture, then the screen filled by cutting, then the screen filled by stretching, then a shape
+ * imposed on the picture - wide, then tall, then square.
+ *
+ * The order is the cycle: the button reads it from here, so a mode added here is a mode the button
+ * walks, the sheet offers and the long-press dialog lists, without a second list to keep in step.
+ */
 enum class VideoAspect(val titleRes: StringResource) {
-    Crop(AYMR.strings.video_crop_screen),
     Fit(AYMR.strings.video_fit_screen),
+    Crop(AYMR.strings.video_crop_screen),
     Stretch(AYMR.strings.video_stretch_screen),
+    Ratio16x9(AYMR.strings.video_ratio_16_9),
+    Ratio4x3(AYMR.strings.video_ratio_4_3),
+    Ratio9x16(AYMR.strings.video_ratio_9_16),
+    Ratio1x1(AYMR.strings.video_ratio_1_1),
 }
 
 /**

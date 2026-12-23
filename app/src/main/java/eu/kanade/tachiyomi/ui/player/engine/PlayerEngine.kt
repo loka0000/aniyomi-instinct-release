@@ -88,7 +88,7 @@ interface PlayerEngine {
 
     fun release()
 
-    enum class AspectRatioMode { FIT, STRETCH, CROP, RATIO_16_9, RATIO_4_3 }
+    enum class AspectRatioMode { FIT, STRETCH, CROP, RATIO_16_9, RATIO_4_3, RATIO_9_16, RATIO_1_1 }
 
     enum class ScreenOrientation { FREE, PORTRAIT, LANDSCAPE, REVERSE_LANDSCAPE }
 }

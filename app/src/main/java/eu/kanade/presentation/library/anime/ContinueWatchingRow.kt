@@ -54,6 +54,7 @@ import eu.kanade.presentation.library.components.LanguageBadge
 import eu.kanade.presentation.library.components.SourceNameBadge
 import eu.kanade.presentation.library.components.UnviewedBadge
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -61,6 +62,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import logcat.LogPriority
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.anime.model.AnimeCover
 import tachiyomi.domain.feature.service.FeaturePreferences
@@ -118,9 +121,10 @@ fun ContinueWatchingRow(
     val progressThreshold by preferences.progressPreference().collectAsState()
     val expandedPreference = remember { preferences.continueWatchingExpanded() }
     var expanded by remember { mutableStateOf(expandedPreference.get()) }
-    // The episodes he took out of the row: skipped here, and nothing about them is changed.
-    val hiddenPreference = remember { preferences.continueWatchingHidden() }
-    var hidden by remember { mutableStateOf(hiddenPreference.get()) }
+    // The series he took out of the row, each with the history time it had when he took it out:
+    // skipped until he plays something from it again, and nothing about the history is changed.
+    val dismissedPreference = remember { preferences.continueWatchingDismissed() }
+    var dismissed by remember { mutableStateOf(parseDismissed(dismissedPreference.get())) }
     // Picking more than one card to take out at once, and the question that guards taking the whole
     // row away: a row he clears by accident is a row he has to build again.
     var selecting by remember { mutableStateOf(false) }
@@ -131,20 +135,24 @@ fun ContinueWatchingRow(
     // the library was recreated.
     val showSourceName by libraryPreferences.sourceNameBadge().collectAsState()
 
-    // What is stored, and what the strip filters on, is the episode id: the row shows one episode
-    // of a series, and taking the row away must take that episode's line away. It used to be given
-    // series ids here, which never matched the filter, so taking several rows away did nothing.
-    fun hideEpisodes(episodeIds: Collection<Long>) {
-        if (episodeIds.isEmpty()) return
-        // The list only ever grows, so it is kept to its newest entries: an id he hid two hundred
-        // rows ago is not coming back, and the list is read every time the library opens.
-        val updated = (hidden + episodeIds.map { it.toString() })
-            .filter { it.toLongOrNull() != null }
-            .toList()
-            .takeLast(MAX_HIDDEN)
-            .toSet()
-        hidden = updated
-        hiddenPreference.set(updated)
+    // A dismissal is the series and the history time it was made at, not the episode id. The row
+    // shows the episode he is about to watch, and that episode moves the moment the one before it
+    // counts as finished, so keying on it brought the series back with no action from him - and the
+    // card he took out was there again the next time he opened the app.
+    fun dismiss(items: Collection<ContinueWatchingItem>) {
+        if (items.isEmpty()) return
+        val updated = dismissed.toMutableMap()
+        items.forEach { item ->
+            // The later of the two times wins, so dismissing the same series twice keeps the newest.
+            updated[item.animeId] = maxOf(updated[item.animeId] ?: Long.MIN_VALUE, item.seenAt)
+        }
+        // Kept to the newest entries: the map is read every time the library opens.
+        val capped = updated.entries
+            .sortedByDescending { it.value }
+            .take(MAX_DISMISSED)
+            .associate { it.key to it.value }
+        dismissed = capped
+        dismissedPreference.set(capped.map { "${it.key}:${it.value}" }.toSet())
     }
 
     // Read again every time the library comes back to the front. The strip sits above the pager and
@@ -170,7 +178,9 @@ fun ContinueWatchingRow(
 
     // The rows on the screen: the ones he has not taken out yet. Read here rather than inside the
     // row so the picking header and the row itself agree on what is showing.
-    val shown = knownItems.orEmpty().filterNot { it.episodeId.toString() in hidden }
+    val shown = knownItems.orEmpty().filterNot { item ->
+        (dismissed[item.animeId] ?: Long.MIN_VALUE) >= item.seenAt
+    }
 
     // Taken out one by one until none is left, the strip goes with them instead of staying as an
     // empty box. While the history is still being read there is nothing to decide yet, so the line
@@ -206,7 +216,7 @@ fun ContinueWatchingRow(
                 )
                 if (selecting) {
                     TextButton(onClick = {
-                        hideEpisodes(shown.filter { it.animeId in picked }.map { it.episodeId })
+                        dismiss(shown.filter { it.animeId in picked })
                         picked = emptySet()
                         selecting = false
                     }) {
@@ -260,7 +270,7 @@ fun ContinueWatchingRow(
                                 picked = picked + item.animeId
                             },
                             onRemoveFromRow = {
-                                hideEpisodes(listOf(item.episodeId))
+                                dismiss(listOf(item))
                             },
                             onOpenSeries = { onOpenSeries(item) },
                             onCast = { onCast(item) },
@@ -279,7 +289,7 @@ fun ContinueWatchingRow(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        hideEpisodes(shown.map { it.episodeId })
+                        dismiss(shown)
                         askingClearAll = false
                     },
                 ) {
@@ -457,12 +467,19 @@ private suspend fun loadContinueWatching(progressThreshold: Float): List<Continu
         val history = Injekt.get<GetAnimeHistory>().subscribe("").first()
         val getEpisode = Injekt.get<GetEpisode>()
         val getEpisodes = Injekt.get<GetEpisodesByAnimeId>()
-        // What he took out, without anything that is not an episode id: a list that only grows is read
-        // on every open, so it is cleaned where it is read.
-        val hiddenPreference = Injekt.get<PlayerPreferences>().continueWatchingHidden()
-        val rawHidden = hiddenPreference.get()
-        val hidden = rawHidden.filter { it.toLongOrNull() != null }.toSet()
-        if (hidden.size != rawHidden.size) hiddenPreference.set(hidden)
+        // The series he took out, with the history time each one was taken out at. An entry that
+        // cannot be read is dropped where it is read: the map is read on every open of the library.
+        val playerPreferences = Injekt.get<PlayerPreferences>()
+        val rawDismissed = playerPreferences.continueWatchingDismissed().get()
+        val dismissed = parseDismissed(rawDismissed)
+        if (dismissed.size != rawDismissed.size) {
+            playerPreferences.continueWatchingDismissed()
+                .set(dismissed.map { "${it.key}:${it.value}" }.toSet())
+        }
+        // The old per-episode list is cleared once and never read again. Two mechanisms answering
+        // the same question is how a card came back after it had been taken out.
+        val legacyHidden = playerPreferences.continueWatchingHidden()
+        if (legacyHidden.get().isNotEmpty()) legacyHidden.set(emptySet())
         // The same numbers the library's posters carry, from the same switches: a row card is a poster
         // of the same series, so it says the same things about it.
         val libraryPrefs = Injekt.get<tachiyomi.domain.library.service.LibraryPreferences>()
@@ -479,63 +496,76 @@ private suspend fun loadContinueWatching(progressThreshold: Float): List<Continu
         val rows = history
             .sortedByDescending { it.seenAt?.time ?: 0L }
             .distinctBy { it.animeId }
+            // Taken out and not played since: the row leaves the series alone until a history line
+            // newer than the one it was dismissed at arrives. Playing anything from the series is
+            // what writes that line, so the card comes back on its own.
+            .filter { row -> (dismissed[row.animeId] ?: Long.MIN_VALUE) < (row.seenAt?.time ?: 0L) }
             .take(HISTORY_ROWS)
 
         val resolved = coroutineScope {
             rows.map { row ->
                 async {
-                    val episodes = getEpisodes.await(row.animeId)
-                    val last = episodes.firstOrNull { it.id == row.episodeId }
-                        ?: getEpisode.await(row.episodeId)
-                        ?: return@async null
-                    val candidate: Episode
-                    val progress: Float
-                    val unfinished = last.takeIf { !it.isFinished(progressThreshold) }
-                    if (unfinished != null) {
-                        candidate = unfinished
-                        progress = unfinished.fractionSeen()
-                    } else {
-                        // That one is over: the next episode is what he is about to watch, with nothing
-                        // seen.
-                        candidate = episodes
-                            .filter { it.episodeNumber > row.episodeNumber }
-                            .sortedBy { it.episodeNumber }
-                            .firstOrNull { !it.isFinished(progressThreshold) }
+                    // A series whose episodes cannot be read is skipped for this load and nothing
+                    // more: a failed read must never be taken for a dismissal, or the card would be
+                    // gone until something else brought it back.
+                    try {
+                        val episodes = getEpisodes.await(row.animeId)
+                        val last = episodes.firstOrNull { it.id == row.episodeId }
+                            ?: getEpisode.await(row.episodeId)
                             ?: return@async null
-                        progress = 0f
+                        val candidate: Episode
+                        val progress: Float
+                        val unfinished = last.takeIf { !it.isFinished(progressThreshold) }
+                        if (unfinished != null) {
+                            candidate = unfinished
+                            progress = unfinished.fractionSeen()
+                        } else {
+                            // That one is over: the next episode is what he is about to watch, with nothing
+                            // seen.
+                            candidate = episodes
+                                .filter { it.episodeNumber > row.episodeNumber }
+                                .sortedBy { it.episodeNumber }
+                                .firstOrNull { !it.isFinished(progressThreshold) }
+                                ?: return@async null
+                            progress = 0f
+                        }
+                        val anime = if (showDownloads || showLocal) getAnime.await(row.animeId) else null
+                        ContinueWatchingItem(
+                            animeId = row.animeId,
+                            title = row.title,
+                            cover = row.coverData,
+                            episodeId = candidate.id,
+                            episodeNumber = candidate.episodeNumber,
+                            progress = progress,
+                            seenAt = row.seenAt?.time ?: 0L,
+                            sourceName = sourceNameOf(row.coverData.sourceId),
+                            downloadCount = if (showDownloads) {
+                                anime?.let { downloadManager.getDownloadCount(it).toLong() } ?: 0L
+                            } else {
+                                0L
+                            },
+                            unseenCount = if (showUnseen) {
+                                episodes.count { !it.seen }.toLong()
+                            } else {
+                                0L
+                            },
+                            isLocal = if (showLocal) {
+                                anime?.isLocal() == true
+                            } else {
+                                false
+                            },
+                            sourceLanguage = if (showLanguage) {
+                                runCatching { sourceManager.getOrStub(row.coverData.sourceId).lang }.getOrDefault("")
+                            } else {
+                                ""
+                            },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logcat(LogPriority.WARN, e) { "Could not read a continue-watching row" }
+                        null
                     }
-                    if (candidate.id.toString() in hidden) return@async null
-                    val anime = if (showDownloads || showLocal) getAnime.await(row.animeId) else null
-                    ContinueWatchingItem(
-                        animeId = row.animeId,
-                        title = row.title,
-                        cover = row.coverData,
-                        episodeId = candidate.id,
-                        episodeNumber = candidate.episodeNumber,
-                        progress = progress,
-                        seenAt = row.seenAt?.time ?: 0L,
-                        sourceName = sourceNameOf(row.coverData.sourceId),
-                        downloadCount = if (showDownloads) {
-                            anime?.let { downloadManager.getDownloadCount(it).toLong() } ?: 0L
-                        } else {
-                            0L
-                        },
-                        unseenCount = if (showUnseen) {
-                            episodes.count { !it.seen }.toLong()
-                        } else {
-                            0L
-                        },
-                        isLocal = if (showLocal) {
-                            anime?.isLocal() == true
-                        } else {
-                            false
-                        },
-                        sourceLanguage = if (showLanguage) {
-                            runCatching { sourceManager.getOrStub(row.coverData.sourceId).lang }.getOrDefault("")
-                        } else {
-                            ""
-                        },
-                    )
                 }
             }.awaitAll()
         }
@@ -557,5 +587,15 @@ private fun sourceNameOf(sourceId: Long): String? = runCatching {
 /** The newest history rows worth reading: twenty cards, and room for the rows that resolve to none. */
 private const val HISTORY_ROWS = 60
 
-/** The most hidden episode ids kept: an id hidden long ago is not coming back. */
-private const val MAX_HIDDEN = 300
+/** The most dismissed series kept: a series dismissed long ago is not coming back on its own. */
+private const val MAX_DISMISSED = 300
+
+/**
+ * The stored dismissals, «animeId:seenAt», as a map from the series to the history time it was
+ * taken out at. An entry that cannot be read is left out rather than kept as a zero.
+ */
+private fun parseDismissed(raw: Set<String>): Map<Long, Long> = raw.mapNotNull { entry ->
+    val animeId = entry.substringBefore(':').toLongOrNull() ?: return@mapNotNull null
+    val seenAt = entry.substringAfter(':', "").toLongOrNull() ?: return@mapNotNull null
+    animeId to seenAt
+}.toMap()

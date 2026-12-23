@@ -785,11 +785,10 @@ fun PlayerControls(
         if (aspectScopeDialogShown) {
             ChoiceScopeDialog(
                 titleRes = AYMR.strings.player_sheets_aspect_ratio_title,
-                choices = listOf(
-                    VideoAspect.Fit to AYMR.strings.video_fit_screen,
-                    VideoAspect.Stretch to AYMR.strings.video_stretch_screen,
-                    VideoAspect.Crop to AYMR.strings.video_crop_screen,
-                ),
+                // Every mode, from the enum itself: the list used to be written out by hand and
+                // fell behind it, and a mode missing from here could never be chosen for an episode
+                // or a series at all.
+                choices = VideoAspect.entries.map { it to it.titleRes },
                 onSelect = { aspect, scope ->
                     viewModel.changeVideoAspect(aspect, scope)
                     aspectScopeDialogShown = false
@@ -839,11 +838,13 @@ fun PlayerControls(
     }
 }
 
-/** The resize mode a single tap on the resize button walks to. */
-private fun nextAspect(current: VideoAspect): VideoAspect = when (current) {
-    VideoAspect.Fit -> VideoAspect.Stretch
-    VideoAspect.Stretch -> VideoAspect.Crop
-    VideoAspect.Crop -> VideoAspect.Fit
+/**
+ * The resize mode a single tap on the resize button walks to: every mode, in the order the enum
+ * declares them, back to the first. Read from the enum so a mode added there is walked here.
+ */
+private fun nextAspect(current: VideoAspect): VideoAspect {
+    val modes = VideoAspect.entries
+    return modes[(modes.indexOf(current) + 1) % modes.size]
 }
 
 fun <T> playerControlsExitAnimationSpec(): FiniteAnimationSpec<T> = tween(

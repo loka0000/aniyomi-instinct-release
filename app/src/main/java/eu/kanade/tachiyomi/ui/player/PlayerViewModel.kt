@@ -29,7 +29,6 @@ import android.graphics.Bitmap
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
-import android.util.DisplayMetrics
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
@@ -1738,6 +1737,10 @@ class PlayerViewModel @JvmOverloads constructor(
         seekCircleJob?.cancel()
         seekCircleJob = null
         isLoading.update { false }
+        // The position the drag landed on is written now, from the engine, not on the next tick:
+        // dragging the bar and closing the player inside the same second used to save nothing, and
+        // the row kept showing where he had been before the drag.
+        saveCurrentEpisodeWatchingProgress()
     }
 
     fun updatePlayBackPos(pos: Float) {
@@ -2204,36 +2207,33 @@ class PlayerViewModel @JvmOverloads constructor(
         applyAspectToPlayer(currentAspect())
     }
 
-    @Suppress("DEPRECATION")
+    /**
+     * Puts [aspect] on the engine that is playing, through the engine's own method.
+     *
+     * There used to be two paths. The view model wrote the mpv properties itself - panscan and
+     * video-aspect-override - and called only Media3's setAspectRatio, so the one place that also
+     * sets keepaspect, the mpv engine's own method, was never called: a stretch asked for
+     * keepaspect off and never got it, and the tap that asked for it changed nothing until the
+     * engine was rebuilt on the next open. Now both engines are reached the same way, and each one
+     * writes the properties its own picture needs.
+     *
+     * Nothing here reads the screen's size. Stretch used to force a ratio taken from the display -
+     * which in portrait is about 0.46 - and blew the picture up in a tall shape; a mode has to mean
+     * the same thing in either orientation, and the only way to promise that is to ask for no ratio
+     * at all and let the engine fill the view it has.
+     */
     private fun applyAspectToPlayer(aspect: VideoAspect) {
-        var ratio = -1.0
-        var pan = 1.0
-        when (aspect) {
-            VideoAspect.Crop -> {
-                pan = 1.0
-            }
-
-            VideoAspect.Fit -> {
-                pan = 0.0
-                MPVLib.setPropertyDouble("panscan", 0.0)
-            }
-
-            VideoAspect.Stretch -> {
-                val dm = DisplayMetrics()
-                activity.windowManager.defaultDisplay.getRealMetrics(dm)
-                ratio = dm.widthPixels / dm.heightPixels.toDouble()
-                pan = 0.0
-            }
-        }
-        media3Engine()?.setAspectRatio(
+        playerEngine?.setAspectRatio(
             when (aspect) {
-                VideoAspect.Crop -> PlayerEngine.AspectRatioMode.CROP
                 VideoAspect.Fit -> PlayerEngine.AspectRatioMode.FIT
+                VideoAspect.Crop -> PlayerEngine.AspectRatioMode.CROP
                 VideoAspect.Stretch -> PlayerEngine.AspectRatioMode.STRETCH
+                VideoAspect.Ratio16x9 -> PlayerEngine.AspectRatioMode.RATIO_16_9
+                VideoAspect.Ratio4x3 -> PlayerEngine.AspectRatioMode.RATIO_4_3
+                VideoAspect.Ratio9x16 -> PlayerEngine.AspectRatioMode.RATIO_9_16
+                VideoAspect.Ratio1x1 -> PlayerEngine.AspectRatioMode.RATIO_1_1
             },
         )
-        MPVLib.setPropertyDouble("panscan", pan)
-        MPVLib.setPropertyDouble("video-aspect-override", ratio)
     }
 
     /**
@@ -3553,18 +3553,22 @@ class PlayerViewModel @JvmOverloads constructor(
         if (isLoadingEpisode.value) return
         val currentEp = currentEpisode.value ?: return
         if (episodeId == -1L) return
-        if (duration == 0) return
 
         val seconds = position * 1000L
         val totalSeconds = duration * 1000L
         // Save last second seen and mark as seen if needed
         currentEp.last_second_seen = seconds
-        currentEp.total_seconds = totalSeconds
+        // A length the engine never reported is not written over one it did report, and the position
+        // is written either way: a stream of unknown length used to be dropped here whole, so it was
+        // never saved at all and the row could not show it.
+        if (totalSeconds > 0L) currentEp.total_seconds = totalSeconds
 
         episodePosition = seconds
 
         saveWatchingProgress(currentEp)
 
+        // Without a length there is no end to have reached.
+        if (totalSeconds <= 0L) return
         val progress = playerPreferences.progressPreference().get()
         // While it casts, this position is the phone's own and not what is being watched: the TV's
         // end is what completes the episode, and it arrives through onCastEpisodeFinished. Without
@@ -3718,7 +3722,47 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun saveCurrentEpisodeWatchingProgress() {
-        currentEpisode.value?.let { saveWatchingProgress(it) }
+        val episode = currentEpisode.value ?: return
+        // The engine's own position, not the one the last tick happened to write: a drag of the bar
+        // and an exit inside the same second used to save the position from before the drag, and a
+        // length the engine knows now is written with it.
+        val position = livePositionMs()
+        if (position != null) {
+            episode.last_second_seen = position
+            liveDurationMs()?.let { episode.total_seconds = it }
+            episodePosition = position
+        }
+        saveWatchingProgress(episode)
+    }
+
+    /**
+     * Where the playing engine is right now, in milliseconds, or null when it has nothing to say.
+     *
+     * The mpv engine publishes its position on a half-second poll, so at the moment of a save its
+     * published value can be behind the picture; the view it reads is asked directly on that engine,
+     * and Media3's own state is already the live position.
+     */
+    private fun livePositionMs(): Long? {
+        val engine = playerEngine ?: return null
+        val state = engine.state.value
+        val position = if (engine.type == PlayerEngineType.MPV) {
+            ((activity.player.timePos ?: 0) * 1000L).takeIf { it > 0L } ?: state.positionMs
+        } else {
+            state.positionMs
+        }
+        return position.takeIf { it > 0L }
+    }
+
+    /** The length the engine knows right now, in milliseconds, or null when it has none. */
+    private fun liveDurationMs(): Long? {
+        val engine = playerEngine ?: return null
+        val state = engine.state.value
+        val duration = if (engine.type == PlayerEngineType.MPV) {
+            ((activity.player.duration ?: 0) * 1000L).takeIf { it > 0L } ?: state.durationMs
+        } else {
+            state.durationMs
+        }
+        return duration.takeIf { it > 0L }
     }
 
     /**

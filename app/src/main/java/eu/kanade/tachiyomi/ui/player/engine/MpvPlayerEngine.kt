@@ -181,6 +181,10 @@ class MpvPlayerEngine(
             PlayerEngine.AspectRatioMode.CROP -> "no"
             PlayerEngine.AspectRatioMode.RATIO_16_9 -> "16:9"
             PlayerEngine.AspectRatioMode.RATIO_4_3 -> "4:3"
+            // The other way round, and square, for the vertical series he watches: a ratio is a
+            // ratio to mpv, so the same property carries them all.
+            PlayerEngine.AspectRatioMode.RATIO_9_16 -> "9:16"
+            PlayerEngine.AspectRatioMode.RATIO_1_1 -> "1:1"
         }
         MPVLib.setPropertyString("keepaspect", if (mode == PlayerEngine.AspectRatioMode.STRETCH) "no" else "yes")
         MPVLib.setPropertyString("video-aspect-override", value)
