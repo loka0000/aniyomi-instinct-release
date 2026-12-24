@@ -32,7 +32,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apks
+          # Named for what it is: this job assembles the release variant without the release
+          # pipeline's signing secrets, so what lands here is the unsigned APK. The signed one comes
+          # from the release run, which has the secrets. A run that produces no APK fails here instead
+          # of uploading nothing quietly.
+          name: apks-unsigned
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
       - name: Upload test report

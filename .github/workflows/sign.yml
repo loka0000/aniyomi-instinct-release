@@ -63,7 +63,7 @@ jobs:
           BT="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -1)"
           echo "build-tools: $BT"
           mkdir -p in out
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name apks --dir in
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name apks-unsigned --dir in
           ls -l in
 
           # 3. Exactly five ABIs, or nothing is signed.
