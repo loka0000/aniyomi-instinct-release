@@ -371,6 +371,13 @@ androidComponents {
 // does not apply, so the property is set on the test tasks directly: either variant records.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     systemProperty("roborazzi.test.record", "true")
+    // The screenshot harness renders the real composables and launches the ComponentActivity declared
+    // in the debug manifest, so it is a debug-only test: run against the release variant it cannot
+    // resolve its own activity and fails. Excluded by its exact class name and only on a Release task,
+    // so no other test can be caught by the pattern.
+    if (name.contains("Release")) {
+        exclude("**/AnimeLinkAllScreenshotTest*")
+    }
     // A failure that prints one line is a failure that has to be guessed at: the whole stack names
     // the .so, the codec or the resource that could not be loaded.
     testLogging {

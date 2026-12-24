@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.player.cast.dlna
 
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -69,7 +70,10 @@ class DlnaSegmentFramesTest {
         val second = balanceSegmentFrames(frames(39, 41), emptyList(), SAMPLES_PER_FRAME, samplesPerSegment)
         assertNotNull(second)
         assertEquals(40, second!!.frames.size)
-        assertEquals(frame(40), second.frames.first(), "the encoder's priming frame is the one dropped")
+        // Compared by content, not by reference: assertEquals on two ByteArrays compares the arrays
+        // themselves, so it failed on two identical frames and would have passed on two different ones
+        // that happened to be the same object.
+        assertArrayEquals(frame(40), second.frames.first(), "the encoder's priming frame is the one dropped")
         assertEquals(0L, second.primingLeft)
     }
 
@@ -82,7 +86,7 @@ class DlnaSegmentFramesTest {
 
         val second = balanceSegmentFrames(frames(41, 39), first.carry, 0L, samplesPerSegment)
         assertNotNull(second)
-        assertEquals(frame(40), second!!.frames.first(), "the carried frame opens the next segment")
+        assertArrayEquals(frame(40), second!!.frames.first(), "the carried frame opens the next segment")
         assertEquals(40, second.frames.size)
     }
 
