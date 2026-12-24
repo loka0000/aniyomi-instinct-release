@@ -1,7 +1,12 @@
 name: instinct build
+
+# Dispatched only, on purpose. This workflow builds a release variant and uploads an APK, and it used
+# to run on a push to any branch - so every gate push on a working branch quietly started a full
+# release build, and those had to be cancelled by hand. Nothing builds before the work is verified:
+# the release side pushes and dispatches this, and that is the only thing that starts it.
 on:
-  push:
-    branches: ['**']
+  workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
