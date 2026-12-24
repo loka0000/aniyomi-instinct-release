@@ -758,6 +758,9 @@ class DlnaSession(
         // other way round, one refusal made every later press say "cannot be turned down" while it
         // was being prepared, including the ones that then worked.
         preparingGain -> STAGE_PREPARING
+        // The set would not state the level it holds, so there is no number to show and nothing was
+        // written: said as unknown, not as 100% and not as "cannot be turned down".
+        phone.levelUnknown && !phone.streaming && servedCopy == null -> STAGE_UNKNOWN
         phone.wasRefused -> STAGE_UNSUPPORTED
         switching -> STAGE_SWITCHING
         phone.streaming || servedCopy != null -> STAGE_APPLIED
@@ -767,6 +770,9 @@ class DlnaSession(
         else -> when (val relay = quiet?.name ?: DlnaAudioGain.mode.name) {
             "READY" -> STAGE_PREPARING
             "REMUX" -> STAGE_APPLIED
+            // The stream is being gained, but this one segment was served as it came: the level is
+            // applied to what is playing around it, and this says which segment is not.
+            "PARTIAL" -> STAGE_PARTIAL
             // The set's own dB volume is the level that is really in the sound, so it is applied.
             // Left as its own name the bar had no line for it, and the road that had just made the
             // television quieter showed 100% with the toggle off and no text at all.
@@ -985,7 +991,9 @@ class DlnaSession(
                 // quiet button and the room got loud while the bar read 40%. The reference is where the
                 // set was before this app first touched it, so a second press does not compound, and
                 // the result is clamped inside the set's own range and never above that reference.
-                val now = renderer.volumeDb()
+                // Two reads before giving up on it: one SOAP timeout is ordinary on a set that is
+                // busy starting a stream, and the level is only unknown if the second one fails too.
+                var now = renderer.volumeDb() ?: renderer.volumeDb()
                 if (now == null) {
                     // A read that failed is not a refusal. One SOAP timeout mid-cast used to set the
                     // level back to 100% and say the set cannot be turned down, while the set was still
@@ -995,6 +1003,9 @@ class DlnaSession(
                     logcat(LogPriority.INFO) {
                         "cast gain: the set did not answer its own level; keeping the one on the bar"
                     }
+                    // Nothing was written and the set never said where it is: the bar says the level
+                    // is unknown rather than showing a percentage nothing put there.
+                    phone.noteLevelUnknown()
                     return Quiet.DB
                 }
                 val range = support ?: volumeSupport()
@@ -1538,6 +1549,10 @@ class DlnaSession(
     }
 
     private suspend fun closeLocked() {
+        // The gain stage's decoder and encoder are this cast's, and a session that closes without
+        // releasing them leaves two codecs allocated for the life of the process - and hands the
+        // next cast the last stream's priming and carried frames.
+        DlnaAudioGain.releaseStage()
         // The set is given its own volume back on the way out: a cast that ends with it turned down
         // would leave the television quieter than he set it, long after the app is done with it.
         restoreSetVolume()
@@ -1568,8 +1583,10 @@ private const val HLS_MIME = "application/vnd.apple.mpegurl"
 private const val STAGE_PREPARING = "PREPARING"
 private const val STAGE_SWITCHING = "SWITCHING"
 private const val STAGE_APPLIED = "APPLIED"
+private const val STAGE_PARTIAL = "PARTIAL"
 private const val STAGE_UNSUPPORTED = "UNSUPPORTED"
 private const val STAGE_SUBTITLES = "SUBTITLES"
+private const val STAGE_UNKNOWN = "UNKNOWN"
 
 /** How many presses the dB range is worth, so a narrow range still moves in visible steps. */
 private const val DB_STEPS_ACROSS_RANGE = 20

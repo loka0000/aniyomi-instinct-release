@@ -581,6 +581,24 @@ private fun CastBarContent(
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.7f),
                         )
+                    } else if (info.gainMode == STAGE_UNKNOWN) {
+                        // The set would not say the level it holds: the bar says it does not know,
+                        // instead of a percentage nothing put there and no line under it.
+                        Text(
+                            text = stringResource(AYMR.strings.cast_volume_gain_unknown),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.7f),
+                        )
+                    } else if (gainActive && info.gainMode == STAGE_PARTIAL) {
+                        // The stream is being gained, but the segment playing now could not be
+                        // rebuilt exactly and went out as it came: he hears one segment louder than
+                        // the ones around it, and this is the line that says why instead of leaving
+                        // him to wonder whether the level is on at all.
+                        Text(
+                            text = stringResource(AYMR.strings.cast_volume_gain_partial),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.7f),
+                        )
                     } else if (gainActive && info.gainMode == STAGE_APPLIED) {
                         // The level is in the sound the set is playing, so nothing here needs doing.
                         // Saying it is the difference between a level that works and a number that
@@ -617,8 +635,10 @@ private const val GAIN_START = 40
 
 /** The four states the bar draws for the level, as the session names them. */
 private const val STAGE_PREPARING = "PREPARING"
+private const val STAGE_UNKNOWN = "UNKNOWN"
 private const val STAGE_SWITCHING = "SWITCHING"
 private const val STAGE_APPLIED = "APPLIED"
+private const val STAGE_PARTIAL = "PARTIAL"
 private const val STAGE_SUBTITLES = "SUBTITLES"
 
 /** One press of the buttons while the reduction is on. */

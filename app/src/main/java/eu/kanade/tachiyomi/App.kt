@@ -91,15 +91,25 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
         GlobalExceptionHandler.initialize(applicationContext, CrashActivity::class.java)
 
-        // TLS 1.3 support for Android < 10
+        // TLS 1.3 support for Android < 10. Conscrypt carries native code, and a device whose ABI
+        // cannot load it would otherwise die here, before the first frame: the app starts without
+        // TLS 1.3 instead, which is a missing feature and not a dead app.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            Security.insertProviderAt(Conscrypt.newProvider(), 1)
+            runCatching { Security.insertProviderAt(Conscrypt.newProvider(), 1) }
+                .onFailure { logcat(LogPriority.WARN, it) { "Could not install Conscrypt" } }
         }
 
         // Avoid potential crashes
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val process = getProcessName()
-            if (packageName != process) WebView.setDataDirectorySuffix(process)
+            if (packageName != process) {
+                // A device with no usable WebView provider, or one whose WebView is already
+                // initialised, throws here - and this runs before the first frame, so the app died at
+                // startup on hardware where the browser subsystem is broken. The suffix only keeps
+                // processes apart, so failing to set it costs a shared directory and nothing else.
+                runCatching { WebView.setDataDirectorySuffix(process) }
+                    .onFailure { logcat(LogPriority.WARN, it) { "Could not set the WebView data directory" } }
+            }
         }
 
         Injekt.importModule(PreferenceModule(this))

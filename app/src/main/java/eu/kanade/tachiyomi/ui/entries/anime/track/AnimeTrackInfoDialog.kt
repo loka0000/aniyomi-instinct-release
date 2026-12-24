@@ -56,6 +56,7 @@ import eu.kanade.tachiyomi.data.track.ExtraTrackLink
 import eu.kanade.tachiyomi.data.track.Tracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.model.AnimeTrackSearch
+import eu.kanade.tachiyomi.data.track.seasonInTitle
 import eu.kanade.tachiyomi.data.track.toTrack
 import eu.kanade.tachiyomi.util.lang.convertEpochMillisZone
 import eu.kanade.tachiyomi.util.system.copyToClipboard
@@ -873,6 +874,7 @@ data class TrackServiceSearchScreen(
                         totalEpisodes = item.total_episodes,
                         lastEpisodeSeen = 0.0,
                         title = item.title,
+                        season = seasonInTitle(item.title),
                     ),
                 )
                 return

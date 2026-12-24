@@ -62,16 +62,25 @@ class RefreshAnimeTracks(
                 .mapNotNull { (trackerId, ofService) ->
                     val service = trackerManager.get(trackerId)
                     if (service == null || !service.isLoggedIn) return@mapNotNull null
+                    // No row at all is refused, exactly as due() refuses it: with the base treated as
+                    // zero the first extra was recorded at its own last-seen number as if that were the
+                    // series number, the sheet drew it, and once the row healed due()'s forward-only
+                    // guard compared against that low baseline and could push an episode the service
+                    // already had.
                     val rowTotal = rowsAfterRefresh.firstOrNull { it.trackerId == trackerId }?.totalEpisodes
-                    if (rowTotal != null && rowTotal <= 0L) return@mapNotNull null
-                    var offset = rowTotal ?: 0L
+                        ?: return@mapNotNull null
+                    if (rowTotal <= 0L) return@mapNotNull null
+                    // Season order, not store order: the counting is the same one due() does, and a
+                    // demoted row is appended to the store - read in store order, the season before it
+                    // borrowed the numbers of the season after it.
+                    var offset = rowTotal
                     // An entry that states no total cannot place the ones after it, so those are read
                     // but never written a number - the same rule due() applies before it offers an
                     // update. Counting from an offset that treated the unknown total as zero shifted
                     // every later entry's recorded number down, and the sheet and the next prompt
                     // drew that wrong number.
                     var unplaceable = false
-                    val reads = ofService.map { entry ->
+                    val reads = ofService.sortedBy { it.resolvedSeason ?: Int.MAX_VALUE }.map { entry ->
                         val at = if (unplaceable) null else offset
                         offset += entry.totalEpisodes
                         if (entry.totalEpisodes <= 0L) unplaceable = true

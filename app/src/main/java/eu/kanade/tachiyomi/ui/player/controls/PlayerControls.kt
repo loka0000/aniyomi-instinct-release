@@ -142,7 +142,9 @@ fun PlayerControls(
     val customButtons by viewModel.customButtons.collectAsState()
     val customButton by viewModel.primaryButton.collectAsState()
 
-    val aspectRatio by playerPreferences.aspectState().collectAsState()
+    // The resize in force for what is playing, not the app-wide setting: after a 4:3 was chosen for
+    // a series the sheet still highlighted «Fit» and the toast said «Fit».
+    val aspectRatio = viewModel.currentAspect()
     val coverBarEnabled by playerPreferences.subtitleCoverBarEnabled().collectAsState()
     var coverBarWidth by remember { mutableFloatStateOf(playerPreferences.subtitleCoverBarWidth().get()) }
     var coverBarHeight by remember { mutableFloatStateOf(playerPreferences.subtitleCoverBarHeight().get()) }

@@ -14,7 +14,15 @@ import tachiyomi.core.common.util.system.logcat
 
 class GlobalExceptionHandler private constructor(
     private val applicationContext: Context,
-    private val defaultHandler: Thread.UncaughtExceptionHandler,
+    /**
+     * The handler that was installed before this one, when there was one.
+     *
+     * Nothing promises a default handler exists - a device can start the app with none, and a plain
+     * JVM starts with none at all - so it is nullable and it is called only when it is there. The
+     * cast used to make it non-null by force, which crashed the app's own onCreate the moment the
+     * handler was installed somewhere without one.
+     */
+    private val defaultHandler: Thread.UncaughtExceptionHandler?,
     private val activityToBeLaunched: Class<*>,
 ) : Thread.UncaughtExceptionHandler {
 
@@ -32,7 +40,7 @@ class GlobalExceptionHandler private constructor(
     override fun uncaughtException(thread: Thread, exception: Throwable) {
         logcat(priority = LogPriority.ERROR, throwable = exception)
         launchActivity(applicationContext, activityToBeLaunched, exception)
-        defaultHandler.uncaughtException(thread, exception)
+        defaultHandler?.uncaughtException(thread, exception)
     }
 
     private fun launchActivity(
@@ -57,7 +65,7 @@ class GlobalExceptionHandler private constructor(
         ) {
             val handler = GlobalExceptionHandler(
                 applicationContext,
-                Thread.getDefaultUncaughtExceptionHandler() as Thread.UncaughtExceptionHandler,
+                Thread.getDefaultUncaughtExceptionHandler() as? Thread.UncaughtExceptionHandler,
                 activityToBeLaunched,
             )
             Thread.setDefaultUncaughtExceptionHandler(handler)

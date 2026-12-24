@@ -194,7 +194,10 @@ object SocialVideoDownloader {
                 cookiesFile(context, url)?.let { addOption("--cookies", it.absolutePath) }
             }
 
-            runningProcesses[url] = processId
+            // One process per link: a second download of the same link used to overwrite the id
+            // cancel stops, so cancel stopped only the newer one and the older process kept writing
+            // the file the newer one replaces.
+            if (runningProcesses.putIfAbsent(url, processId) != null) return@withContext null
             // The process id is what cancel(url) stops, so a download that is taking too long can be
             // dropped from the dialog instead of locking it until it finishes.
             YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->

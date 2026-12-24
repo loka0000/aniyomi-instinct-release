@@ -3,7 +3,6 @@ package eu.kanade.tachiyomi.ui.player.cast.dlna
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
-import android.media.MediaExtractor
 import android.media.MediaFormat
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
@@ -38,25 +37,17 @@ object DlnaAudioGain {
     private const val MAX_PES_BODY = 0xFFFF - 8
 
     /**
-     * The most one segment's sound may take to be decoded and encoded again.
-     *
-     * A decoder that never reports the end of its stream never lets the encoder be told the sound
-     * ended, and the loop below then spins on a zero-timeout dequeue with two codecs held, on the
-     * thread the television's request is waiting on - so the request never completes and the set
-     * hangs on a black screen. The same shape as the burn's own wait: give it a deadline, then give
-     * up and let the caller use the original bytes.
-     */
-    private const val REBUILD_TIMEOUT_MS = 60_000L
-
-    /**
      * The longest a segment waits its turn before it is served as it came.
      *
      * A prefetching set asks for several segments at once, each on its own thread, and one rebuild
-     * can take up to [REBUILD_TIMEOUT_MS]: waiting for a turn that long is what left the set with
-     * segments that never arrived. A few seconds covers the ordinary case, where the segments come
-     * one after another, and no segment can stall the set.
+     * can take the stage's own segment timeout: waiting for a turn that long is what left the set
+     * with segments that never arrived. A few seconds covers the ordinary case, where the segments
+     * come one after another, and no segment can stall the set.
      */
     private const val WAIT_FOR_TURN_MS = 4_000L
+
+    /** The longest the end of a cast waits for a rebuild in flight before it frees the pair anyway. */
+    private const val RELEASE_WAIT_MS = 10_000L
 
     /** What [detail] says when the stream is a single file, which no segment of is ever rebuilt. */
     private const val PROGRESSIVE_DETAIL = "progressive stream"
@@ -78,12 +69,16 @@ object DlnaAudioGain {
         /** This stream cannot be rebuilt (not TS+ADTS AAC, no video): original bytes. */
         UNSUPPORTED,
 
+        /**
+         * The stream is being gained, but this segment was served exactly as it came: it could not
+         * be made exact. The level is in the sound around it and not in that one segment, and the
+         * bar says which of the two it is looking at.
+         */
+        PARTIAL,
+
         /** A rebuild failed on a segment: the original bytes went through for it. */
         FAILED,
     }
-
-    /** Where a segment's audio is written while it is decoded and encoded again. */
-    var cacheDir: File? = null
 
     @Volatile
     var percent: Int = 100
@@ -145,6 +140,19 @@ object DlnaAudioGain {
     fun resetStream() {
         segmented = null
         transportStream = true
+        // The gain stage belongs to the stream that was playing, not to the app: a decoder, an
+        // encoder, the priming still owed and the frames carried over are all the last episode's.
+        // Left in place, the next episode inherited them - and an episode at a different sample rate
+        // was then read as a stream that changed format mid-way, which failed the stage for the rest
+        // of the cast.
+        // Under the rebuild lock: a worker may be inside doRebuild or encode on another thread, and
+        // resetting the codecs under it made that worker throw - caught as a stage failure, after
+        // which the level silently stopped applying for the rest of the cast.
+        if (!withRebuildLock(WAIT_FOR_TURN_MS, stage::reset)) {
+            // The worker inside the rebuild is the only thread allowed to touch the codecs; the close
+            // is handed to it, and taken back here if it has already left.
+            closePairAfterWait("a rebuild outlasted the new stream")
+        }
         if (percent < 100) {
             mode = Mode.READY
             detail = ""
@@ -213,6 +221,11 @@ object DlnaAudioGain {
      */
     fun rebuild(body: ByteArray): ByteArray? {
         if (!active() || !transportStream) return null
+        if (releasePending) {
+            // The bar stops claiming the level is in the sound: this segment goes out as it came.
+            noteServedUntouched()
+            return null
+        }
         // One rebuild at a time. NanoHTTPD answers segment requests on several threads: two rebuilds
         // at once meant two codec pairs on a phone that usually has one, and `mode`/`detail` written
         // from both.
@@ -222,7 +235,13 @@ object DlnaAudioGain {
         // and a set that prefetches four segments could have three of them queued behind rebuilds
         // while it waited for a segment that never arrived. One segment at the wrong loudness is a
         // far smaller harm than a stall.
-        if (!rebuildLock.tryLock(WAIT_FOR_TURN_MS, TimeUnit.MILLISECONDS)) return null
+        if (!rebuildLock.tryLock(WAIT_FOR_TURN_MS, TimeUnit.MILLISECONDS)) {
+            // Served at full level while the segments around it are gained, and nothing was rebuilt
+            // for it: said here the way the Range path says it, or the bar claims the level is in a
+            // sound it is not in.
+            noteServedUntouched()
+            return null
+        }
         try {
             val result = try {
                 doRebuild(body, gain())
@@ -233,19 +252,68 @@ object DlnaAudioGain {
                 return null
             }
             if (result == null) {
-                if (mode == Mode.READY) mode = Mode.UNSUPPORTED
-                if (mode == Mode.REMUX) mode = Mode.FAILED
+                // Three different things, said as three: a stream this stage cannot rebuild at all,
+                // a stage that has given up for the rest of the cast, and one segment that could not
+                // be made exact while the stream around it is being gained.
+                if (stage.failed) {
+                    mode = Mode.FAILED
+                } else if (mode == Mode.REMUX || mode == Mode.PARTIAL) {
+                    mode = Mode.PARTIAL
+                }
+                // READY stays READY: a segment that failed before anything has been rebuilt says
+                // nothing about the stream yet, and UNSUPPORTED is what makes appliedLevel read
+                // 100%, gainGivenUp read true, and a press take the set's own volume road. The
+                // stream is only called unrebuildable once a segment has actually been parsed and
+                // found to be outside what this stage handles.
             } else {
                 mode = Mode.REMUX
             }
             return result
         } finally {
+            // The last thing done while still holding the lock, on the only thread that may touch the
+            // codecs.
+            drainPendingRelease()
             rebuildLock.unlock()
         }
     }
 
+    /**
+     * A segment that goes through without a rebuild being tried at all.
+     *
+     * A seek asks for a Range and is served exactly as it came, so nothing was rebuilt for it and the
+     * level is not in it. Left unsaid, the bar claimed the level was applied while the set played one
+     * segment at full volume.
+     */
+    fun noteServedUntouched() {
+        if (mode == Mode.REMUX || mode == Mode.PARTIAL) mode = Mode.PARTIAL
+    }
+
+    /**
+     * A problem with this segment, not with the stream.
+     *
+     * A segment without a PAT, without two audio PES, or whose audio is not ADTS AAC says nothing
+     * about the one after it. The stream is only called unrebuildable when nothing has ever been
+     * rebuilt from it; once something has, this is one segment served untouched and it is reported
+     * as that - otherwise a single bad segment told him the whole feature was off, and a press in
+     * that window took the set's own road for the rest of the cast.
+     */
+    private fun segmentUnrebuildable(reason: String) {
+        detail = reason
+        mode = if (mode == Mode.REMUX || mode == Mode.PARTIAL) Mode.PARTIAL else Mode.UNSUPPORTED
+    }
+
     /** One rebuild at a time: two at once meant two codec pairs and shared state written twice. */
     private val rebuildLock = ReentrantLock()
+
+    /**
+     * Set when the pair had to be freed but the lock was held: the worker does it as it leaves.
+     *
+     * Until then the stage is unusable and every segment is served exactly as it came - the honest
+     * state, and the one that cannot turn a close into a stage failure on a set that cannot turn
+     * itself down.
+     */
+    @Volatile
+    private var releasePending = false
 
     // ---------------------------------------------------------------- the rebuild
 
@@ -319,8 +387,7 @@ object DlnaAudioGain {
         }
         // only ADTS AAC and an H.264 track are handled. Anything else is served as it is.
         if (audioPid < 0 || videoPid < 0) {
-            mode = Mode.UNSUPPORTED
-            detail = "no ADTS AAC audio"
+            segmentUnrebuildable("no ADTS AAC audio")
             return null
         }
 
@@ -357,8 +424,7 @@ object DlnaAudioGain {
         }
         closeOpen(count - 1)
         if (pesList.size < 2) {
-            mode = Mode.UNSUPPORTED
-            detail = "no audio PES"
+            segmentUnrebuildable("no audio PES")
             return null
         }
 
@@ -589,237 +655,101 @@ object DlnaAudioGain {
 
     // ---------------------------------------------------------------- audio codec
 
-    /** Decodes the segment's AAC, attenuates it and encodes it back. Frames, rate, channels. */
-    private fun encodeAdts(
-        pesList: List<Pes>,
-        gain: Float,
-    ): Triple<List<ByteArray>, Int, Int>? {
-        val cache = cacheDir ?: return null
-        val source = File.createTempFile("cast-gain", ".aac", cache)
-        var decoder: MediaCodec? = null
-        var encoder: MediaCodec? = null
-        var extractor: MediaExtractor? = null
-        try {
-            java.io.FileOutputStream(source).use { stream ->
-                for (pes in pesList) stream.write(pes.adts)
-            }
-            extractor = MediaExtractor()
-            extractor.setDataSource(source.absolutePath)
-            var track = -1
-            var format: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val candidate = extractor.getTrackFormat(i)
-                val mime = candidate.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
-                    track = i
-                    format = candidate
-                    break
-                }
-            }
-            if (track < 0 || format == null) {
-                mode = Mode.UNSUPPORTED
-                detail = "audio is not AAC"
-                return null
-            }
-            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            val bitrate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) {
-                format.getInteger(MediaFormat.KEY_BIT_RATE).coerceIn(64_000, 320_000)
-            } else {
-                128_000
-            }
+    /**
+     * The gain stage for this cast: one decoder and one encoder, alive for the whole stream.
+     *
+     * They used to be built and thrown away for every segment, and an AAC encoder pays its priming
+     * and its padding once per encode - so the stream grew a few milliseconds longer every two
+     * seconds and the set played audio that had drifted out of step with its own timestamps.
+     * [DlnaAacGainStage] holds the pair across segments and balances each one against the samples it
+     * brought.
+     */
+    private val stage = DlnaAacGainStage()
 
-            decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            // The gain is arithmetic on 16-bit samples, so the decoder is told to answer in 16-bit
-            // rather than being left to choose: a decoder returning float samples would be read as
-            // integers and the television would get noise on time instead of sound.
-            format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            decoder.configure(format, null, null, 0)
-            decoder.start()
-
-            val outFormat = MediaFormat.createAudioFormat(
-                MediaFormat.MIMETYPE_AUDIO_AAC,
-                sampleRate,
-                channels,
-            ).apply {
-                setInteger(
-                    MediaFormat.KEY_AAC_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.AACObjectLC,
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32 * 1024)
-            }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            encoder.configure(outFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            encoder.start()
-
-            val frames = ArrayList<ByteArray>()
-            val info = MediaCodec.BufferInfo()
-            // The encoder's own description. It shared [info] with the decoder, and draining the
-            // encoder overwrote the flags of the decoder buffer being handled - so the decoder's
-            // end-of-stream could be read as the encoder's and missed, and the loop then ran to the
-            // 60 second rebuild timeout before failing a segment that was fine.
-            val encInfo = MediaCodec.BufferInfo()
-            val pcm = ByteBuffer.allocateDirect(64 * 1024)
-            // What the decoder actually answers in, filled in when it says.
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
-            extractor.selectTrack(track)
-            var inputDone = false
-            var decoderDone = false
-            var encoderDone = false
-
-            /**
-             * Takes whatever the encoder has finished, which is what frees an input buffer.
-             *
-             * Called from the loop and from the wait for an input buffer below: the wait used to
-             * give up after five seconds and drop the decoded block, and a dropped block is an
-             * audible gap at a segment boundary - while the other two implementations of this same
-             * job wait and drain instead.
-             */
-            fun drainEncoder() {
-                var encIndex = encoder.dequeueOutputBuffer(encInfo, 0)
-                while (encIndex >= 0) {
-                    val buffer = encoder.getOutputBuffer(encIndex)!!
-                    if (encInfo.size > 0) {
-                        buffer.position(encInfo.offset)
-                        buffer.limit(encInfo.offset + encInfo.size)
-                        val data = ByteArray(encInfo.size)
-                        buffer.get(data)
-                        frames.add(data)
-                    }
-                    val eos = encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    encoder.releaseOutputBuffer(encIndex, false)
-                    if (eos) encoderDone = true
-                    encIndex = encoder.dequeueOutputBuffer(encInfo, 0)
-                }
-            }
-
-            val deadline = System.currentTimeMillis() + REBUILD_TIMEOUT_MS
-            while (!encoderDone) {
-                if (System.currentTimeMillis() > deadline) {
-                    mode = Mode.FAILED
-                    detail = "the rebuild did not finish in ${REBUILD_TIMEOUT_MS / 1000}s"
-                    return null
-                }
-                if (!inputDone) {
-                    val index = decoder.dequeueInputBuffer(5_000)
-                    if (index >= 0) {
-                        val buffer = decoder.getInputBuffer(index)!!
-                        val size = extractor.readSampleData(buffer, 0)
-                        if (size < 0) {
-                            decoder.queueInputBuffer(
-                                index,
-                                0,
-                                0,
-                                0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                            )
-                            inputDone = true
-                        } else {
-                            decoder.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
-                if (!decoderDone) {
-                    val index = decoder.dequeueOutputBuffer(info, 5_000)
-                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        pcmEncoding = pcmEncodingOf(decoder.outputFormat)
-                        if (pcmEncoding != AudioFormat.ENCODING_PCM_16BIT &&
-                            pcmEncoding != AudioFormat.ENCODING_PCM_FLOAT
-                        ) {
-                            mode = Mode.UNSUPPORTED
-                            detail = "the decoder answered in PCM encoding $pcmEncoding"
-                            return null
-                        }
-                    }
-                    if (index >= 0) {
-                        val buffer = decoder.getOutputBuffer(index)!!
-                        // Read before anything else touches [info]: the wait for an encoder input
-                        // buffer below drains the encoder, and the PTS and the end-of-stream flag of
-                        // this decoder buffer are what the encoder has to be given.
-                        val pts = info.presentationTimeUs
-                        val decEos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                        if (info.size > 0) {
-                            pcm.clear()
-                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                val bytes = attenuateFloats(buffer, info.offset, info.size, gain, pcm)
-                                pcm.position(0)
-                                pcm.limit(bytes)
-                            } else {
-                                attenuate(buffer, info.offset, info.size, gain)
-                                buffer.position(info.offset)
-                                buffer.limit(info.offset + info.size)
-                                pcm.put(buffer)
-                                pcm.flip()
-                            }
-                            var encIndex = encoder.dequeueInputBuffer(5_000)
-                            while (encIndex < 0 && System.currentTimeMillis() < deadline) {
-                                drainEncoder()
-                                encIndex = encoder.dequeueInputBuffer(5_000)
-                            }
-                            if (encIndex >= 0) {
-                                val encBuffer = encoder.getInputBuffer(encIndex)!!
-                                encBuffer.clear()
-                                encBuffer.put(pcm)
-                                encoder.queueInputBuffer(
-                                    encIndex,
-                                    0,
-                                    pcm.limit(),
-                                    pts,
-                                    0,
-                                )
-                            }
-                        }
-                        decoder.releaseOutputBuffer(index, false)
-                        if (decEos) {
-                            decoderDone = true
-                            // Waited for, not taken if it happens to be free: an encoder with every
-                            // input buffer in use would otherwise never be told the sound ended, and
-                            // the loop would run to the rebuild timeout with nothing to do.
-                            var encIndex = encoder.dequeueInputBuffer(5_000)
-                            while (encIndex < 0 && System.currentTimeMillis() < deadline) {
-                                drainEncoder()
-                                encIndex = encoder.dequeueInputBuffer(5_000)
-                            }
-                            if (encIndex >= 0) {
-                                encoder.queueInputBuffer(
-                                    encIndex,
-                                    0,
-                                    0,
-                                    0,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
-                            }
-                        }
-                    }
-                }
-                drainEncoder()
-                if (frames.size > 8000) break
-            }
-            if (frames.isEmpty()) {
-                mode = Mode.FAILED
-                detail = "no encoded frames"
-                return null
-            }
-            return Triple(frames, sampleRate, channels)
-        } catch (t: Throwable) {
-            logcat(LogPriority.ERROR, t) { "cast audio gain" }
-            detail = t.message.orEmpty()
-            mode = Mode.FAILED
-            return null
-        } finally {
-            runCatching { source.delete() }
-            runCatching { decoder?.stop() }
-            runCatching { decoder?.release() }
-            runCatching { encoder?.stop() }
-            runCatching { encoder?.release() }
-            runCatching { extractor?.release() }
+    /** Releases the stream's codecs. Called when the cast ends, never between segments. */
+    fun releaseStage() {
+        // Under the same lock, for the same reason: releasing a MediaCodec a worker is inside threw
+        // there, the throw was caught as a stage failure, and the level stopped applying for the rest
+        // of the cast on a set that cannot turn itself down. The wait is longer than a segment's
+        // because nothing is waiting on this one, and the pair is still freed if it runs out - the
+        // codec instances have to be back before the next cast.
+        // Never released from this thread while a worker may be inside encode: that threw in the
+        // worker's codec call, encode caught it as a stage failure, and the level stopped applying for
+        // the rest of the cast. A stage's own segment budget is 20s, so a wait short enough to be safe
+        // is not long enough to be sure - the close is handed over instead.
+        if (!withRebuildLock(RELEASE_WAIT_MS, stage::release)) {
+            closePairAfterWait("a rebuild outlasted the cast")
         }
     }
 
+    /**
+     * Hands the close to the worker, and takes it back if the worker has already left.
+     *
+     * The flag alone could strand itself: a worker may read it a moment before it is set and unlock
+     * without freeing, and then nobody takes the lock again - rebuild() answers null for ever, the
+     * level never applies on any cast again, and the bar goes on saying it does. Taking the lock once
+     * more either finds it free, and frees the pair here, or leaves the job to the worker inside.
+     */
+    private fun closePairAfterWait(why: String) {
+        releasePending = true
+        if (withRebuildLock(WAIT_FOR_TURN_MS, ::drainPendingRelease)) {
+            logcat(LogPriority.INFO) { "cast audio gain: $why; the pair was freed after it" }
+            return
+        }
+        logcat(LogPriority.WARN) { "cast audio gain: $why; it frees the pair as it leaves" }
+    }
+
+    /** Frees the pair if a close was left pending. Called only with the rebuild lock held. */
+    private fun drainPendingRelease() {
+        if (!releasePending) return
+        releasePending = false
+        runCatching { stage.release() }
+    }
+
+    /**
+     * Runs [block] with the rebuild lock held, waiting up to [waitMs].
+     *
+     * Every touch of the codecs goes through here. False when the wait ran out, and the caller then
+     * says so and does the work anyway rather than leaking a codec pair.
+     */
+    private fun withRebuildLock(waitMs: Long, block: () -> Unit): Boolean {
+        if (!rebuildLock.tryLock(waitMs, TimeUnit.MILLISECONDS)) return false
+        try {
+            block()
+        } finally {
+            rebuildLock.unlock()
+        }
+        return true
+    }
+
+    /**
+     * Rebuilds the audio of one segment.
+     *
+     * The answer is the same number of samples the segment brought, so the segment keeps its own
+     * duration and its own PES timestamps. Null means this segment is served exactly as it came: a
+     * codec refused its configuration, the sample count did not balance, or the stream is not one
+     * this stage can rebuild.
+     */
+    private fun encodeAdts(pesList: List<Pes>, gain: Float): Triple<List<ByteArray>, Int, Int>? {
+        val adts = java.io.ByteArrayOutputStream()
+        for (pes in pesList) adts.write(pes.adts)
+        val result = stage.encode(adts.toByteArray(), gain)
+        if (result == null) {
+            if (stage.failed) {
+                mode = Mode.FAILED
+                detail = stage.failureDetail
+            } else if (stage.failureDetail.isNotEmpty()) {
+                // The segment is served as it came, and what is said is what the cast bar shows: the
+                // gain is not in effect for this stream, not that it is.
+                detail = stage.failureDetail
+            }
+            return null
+        }
+        return Triple(result.frames, result.sampleRate, result.channels)
+    }
+
     /** Multiplies the 16 bit PCM in [buffer] by [gain], clipping instead of wrapping. */
-    private fun attenuate(buffer: ByteBuffer, offset: Int, size: Int, gain: Float) {
+    internal fun attenuate(buffer: ByteBuffer, offset: Int, size: Int, gain: Float) {
         if (gain >= 1f || size < 2) return
         // The view is made over a copy put back to the buffer's start: [offset] counts from there,
         // while asShortBuffer() starts at the buffer's own position. A decoder that hands its output
@@ -841,7 +771,7 @@ object DlnaAudioGain {
      * many bytes it wrote. This is what a decoder that ignored the request for 16 bit gets: its
      * samples are converted here, so what reaches the encoder is always 16 bit.
      */
-    private fun attenuateFloats(
+    internal fun attenuateFloats(
         source: ByteBuffer,
         offset: Int,
         size: Int,
@@ -869,7 +799,7 @@ object DlnaAudioGain {
  * Asking for 16 bit in the configure format is a request, not a guarantee: a decoder is free to
  * answer in float, and float bytes read as shorts are noise at the right time.
  */
-private fun pcmEncodingOf(format: MediaFormat?): Int {
+internal fun pcmEncodingOf(format: MediaFormat?): Int {
     if (format == null || !format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
         return AudioFormat.ENCODING_PCM_16BIT
     }

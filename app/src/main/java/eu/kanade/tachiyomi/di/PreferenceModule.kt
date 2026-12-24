@@ -8,6 +8,7 @@ import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.anime.AnimeGuide
+import eu.kanade.tachiyomi.data.anime.AnimeLinkRejections
 import eu.kanade.tachiyomi.data.anime.AnimeStripPin
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.ui.player.cast.CastRecord
@@ -61,6 +62,9 @@ class PreferenceModule(val app: Application) : InjektModule {
         }
         addSingletonFactory {
             AnimeGuide(get())
+        }
+        addSingletonFactory {
+            AnimeLinkRejections(get())
         }
         addSingletonFactory {
             AnimeStripPin(get())

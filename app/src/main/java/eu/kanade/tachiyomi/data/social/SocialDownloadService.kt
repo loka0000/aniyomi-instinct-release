@@ -48,6 +48,15 @@ class SocialDownloadService : Service() {
     /** The links he stopped from the card, so a stopped download is not reported as a failure. */
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * How far each link's card has got, so a second share can put the same card back up.
+     *
+     * A start that came through startForegroundService has a few seconds to reach startForeground or
+     * the process is killed, and the duplicate-share refusal has to make that call itself - with the
+     * progress the card already shows, or the card would jump back to zero.
+     */
+    private val progressByUrl = ConcurrentHashMap<String, Float>()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             val url = intent.getStringExtra(EXTRA_URL)
@@ -76,11 +85,27 @@ class SocialDownloadService : Service() {
             ?: SocialVideoDownloader.SocialQuality.Highest
 
         // The card exists before the work does: a foreground service has to show one, and he should
-        // see the download the moment he presses the button.
+        // see the download the moment he presses the button. It is put up before the duplicate check
+        // and not after it: this start came through startForegroundService, which gives the service a
+        // few seconds to call startForeground or the process is killed - and the one thing that would
+        // have cleared it in time is the running download's next whole-percent callback, which is
+        // exactly what is not firing when the card looks stuck and he shares the link again.
         startForeground(
             Notifications.ID_SOCIAL_DOWNLOAD_PROGRESS,
-            notifier.progress(title, 0f, cancelIntent(url)),
+            notifier.progress(title, progressByUrl[url] ?: 0f, cancelIntent(url)),
         )
+
+        // One link is one download. Sharing the same link again while it is running used to overwrite
+        // jobs[url]: the first download kept running with nothing holding it, cancel stopped only the
+        // newer one, and the older one then deleted the file the newer one had written. The second
+        // share is refused, not started, and the service is not stopped either - stopSelf here took
+        // the service down under the download that is still running.
+        if (jobs.containsKey(url)) {
+            logcat(LogPriority.INFO) {
+                "That link is already downloading; refused the second share and kept the card"
+            }
+            return START_NOT_STICKY
+        }
         running.incrementAndGet()
         jobs[url] = scope.launch { download(url, quality, title) }
         return START_NOT_STICKY
@@ -107,6 +132,7 @@ class SocialDownloadService : Service() {
                     // be redrawn, and every redraw is a call across the binder.
                     if (percent != lastPercent) {
                         lastPercent = percent
+                        progressByUrl[url] = value
                         startForeground(
                             Notifications.ID_SOCIAL_DOWNLOAD_PROGRESS,
                             notifier.progress(title, value, cancelIntent(url)),
@@ -114,17 +140,16 @@ class SocialDownloadService : Service() {
                     }
                 },
             )
-            if (url in cancelled) {
-                cancelled.remove(url)
-                return
-            }
+            if (url in cancelled) return
             if (name == null) {
                 notifier.failed()
                 return
             }
             // The new file belongs on the «Aniyomi videos» shelf straight away, and the entry it
             // lands in is what the finished card opens.
-            val anime = Injekt.get<EnsureAnimeVideosLibrary>().awaitWithRefresh()
+            // The file is saved whether or not the shelf can be read back: a refresh that throws
+            // used to report a finished download as a failure, and the card never appeared.
+            val anime = runCatching { Injekt.get<EnsureAnimeVideosLibrary>().awaitWithRefresh() }.getOrNull()
             notifier.complete(title, name, anime?.id)
         } catch (e: CancellationException) {
             // He stopped it from the card; that is not a failure to report.
@@ -133,7 +158,12 @@ class SocialDownloadService : Service() {
             logcat(LogPriority.ERROR, e) { "Social download failed" }
             notifier.failed()
         } finally {
+            // Whether it was cancelled, failed or finished, this link is done: left in the set, the
+            // next share of the same link would download the file and then return before the card
+            // and the library refresh.
+            cancelled.remove(url)
             jobs.remove(url)
+            progressByUrl.remove(url)
             // The foreground card goes only when the last download this service carries is done.
             if (running.decrementAndGet() <= 0) {
                 stopForegroundNow()

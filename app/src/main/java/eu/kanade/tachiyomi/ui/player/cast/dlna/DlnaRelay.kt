@@ -47,7 +47,6 @@ class DlnaRelay(
     private data class Target(val url: String, val headers: Headers?, val mimeType: String? = null)
 
     init {
-        DlnaAudioGain.cacheDir = context.cacheDir
     }
 
     private val targets = ConcurrentHashMap<String, Target>()
@@ -419,6 +418,11 @@ class DlnaRelay(
                 )
             }
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "empty")
+        }
+        if (DlnaAudioGain.active() && session.headers["range"] != null) {
+            // A seek: this segment is handed over as it came, and the bar says so instead of claiming
+            // the level is in the sound it is hearing.
+            DlnaAudioGain.noteServedUntouched()
         }
 
         val length = response.header("Content-Length")?.toLongOrNull() ?: -1L

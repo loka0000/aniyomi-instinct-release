@@ -173,9 +173,25 @@ class PhoneStream(
         if (playing) resumedAt = System.currentTimeMillis()
     }
 
+    /**
+     * True when the set would not say the level it holds.
+     *
+     * A read that failed is not a refusal and it is not a level: nothing was written and the set
+     * never said where it is, so the bar has no number to put there and says it does not know instead
+     * of showing 100% over a television that is still quiet.
+     */
+    var levelUnknown: Boolean = false
+        private set
+
+    /** The set did not answer its own level, so the bar has nothing honest to show. */
+    fun noteLevelUnknown() {
+        levelUnknown = true
+    }
+
     /** The level asked for on a road that moves the set's own volume, which is where it is applied. */
     fun setRequested(level: Int) {
         requested = level.coerceIn(1, 100)
+        levelUnknown = false
     }
 
     /**
@@ -193,6 +209,7 @@ class PhoneStream(
     fun refuse() {
         requested = 100
         refused = true
+        levelUnknown = false
     }
 
     /**
@@ -204,6 +221,7 @@ class PhoneStream(
      */
     fun accept() {
         refused = false
+        levelUnknown = false
     }
 
     /**

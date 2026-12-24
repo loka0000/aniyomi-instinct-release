@@ -155,12 +155,24 @@ fun AnimeTrackInfoDialogHome(
         } else {
             emptyList()
         }
+        // Only the parts the trackers describe once: a film and a first season can both sit at
+        // (season 1, part 1), and keyed on the numbers alone both guide lines borrowed the same live
+        // line - the same count, the same aired figure, the same state. Where the numbers are shared,
+        // the pick keeps its own stored line instead of showing the other one's.
         val liveByPart = trackerPartLines
             .filter { it.season != null }
-            .associateBy { it.season to it.part }
+            .groupBy { it.season to it.part }
+            .filterValues { it.size == 1 }
+            .mapValues { it.value.first() }
         val guideLines = storedGuideLines.map { line ->
             liveByPart[line.pick.season to line.pick.part]?.let { live -> line.copy(text = live.text) } ?: line
         }
+        // «اربط الكل» above the strips: one name box and one press links every season of the series
+        // on every service, and the seasons come back as boxes with their services inside them.
+        if (animeId != null) {
+            AnimeLinkAllHost(animeId = animeId, animeTitle = animeTitle)
+        }
+
         // The row is always there: he asked to reach the guide from a series with nothing linked
         // yet, and the guide says on its own what it can do when there is no service to search.
         GuideBlock(

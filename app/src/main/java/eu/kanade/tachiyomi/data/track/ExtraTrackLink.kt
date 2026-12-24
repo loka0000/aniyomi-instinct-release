@@ -29,16 +29,24 @@ object ExtraTrackLink {
         val totalEpisodes: Long,
         val lastEpisodeSeen: Double,
         val title: String,
-    ) {
         /**
-         * The season this entry names in the service's own title, when it names one: «Show Season 2»
-         * and «Show S2» both answer 2. Null when the title says nothing about a season.
+         * The season the guide says this entry is, which is the only trustworthy one.
+         *
+         * A service's own title is not: «Attack on Titan 2», «Overlord II» and «Shingeki no Kyojin: The
+         * Final Season» name no season a parser can read, and ordering the entries by what the title
+         * says put those after everything else - so the numbering went to the wrong season. Null on a
+         * record written before this field existed, and then the title is the fallback.
          */
-        val season: Int? get() = seasonInTitle(title)
+        val season: Int? = null,
+    ) {
+        /** The season to count by: the guide's, or the title's when the record predates the field. */
+        val resolvedSeason: Int? get() = season ?: seasonInTitle(title)
 
         /** The line this entry is stored as. A title is one line, so a break in it becomes a space. */
         val encoded: String
-            get() = "$trackerId|$remoteId|$totalEpisodes|$lastEpisodeSeen|${title.replace('\n', ' ')}"
+            get() = V2 +
+                "$trackerId|$remoteId|$totalEpisodes|$lastEpisodeSeen|${season ?: NO_SEASON}|" +
+                title.replace('\n', ' ')
     }
 
     private val revisionFlow = MutableStateFlow(0)
@@ -83,14 +91,24 @@ object ExtraTrackLink {
             // Where the service's own row ends. A row that states no total cannot place the entries
             // after it, and a number guessed from it would be sent to the service as if it were
             // right, so those entries wait rather than move on a wrong number.
-            val rowTotal = rowTotals[trackerId]
-            if (rowTotal != null && rowTotal <= 0L) return@forEach
-            var offset = rowTotal ?: 0L
+            //
+            // No row at all is the same case, and it used to be read as a base of zero: an orphaned
+            // entry's number then landed outside its own total, insideEntry refused it, and it was
+            // never due again on that service. Nothing is sent until the row is back - and a press
+            // puts one back.
+            val rowTotal = rowTotals[trackerId] ?: return@forEach
+            if (rowTotal <= 0L) return@forEach
+            // Counted in season order, not in store order: a row that was demoted to an extra is
+            // appended, so a store holding [season 3, season 2] gave season 3 the numbers from the
+            // row's total and season 2 the ones after season 3 - a 12-episode entry that was never due
+            // until episode 35, and then carried numbers belonging to the season before it. Sorting
+            // here closes the whole class, including a one-off stored as season 1 part 1.
+            var offset = rowTotal
             // An entry that states no total cannot place the ones after it: they used to be counted
             // from an offset that treated it as zero, so their number was wrong - the same harm the
             // confirmation exists to prevent, one level down from the row.
             var unplaceable = false
-            ofService.forEach { entry ->
+            ofService.sortedBy { it.resolvedSeason ?: Int.MAX_VALUE }.forEach { entry ->
                 // The episode number keeps its fraction: 12.5 counted from an offset of 12 used to
                 // be sent as 0, and the entry never moved past its first episode.
                 val number = episodeNumber - offset
@@ -161,20 +179,49 @@ object ExtraTrackLink {
         revisionFlow.value++
     }
 
-    private fun decode(raw: String): List<Entry> {
+    /** What a record with no season says in the season field. Never an empty field. */
+    private const val NO_SEASON = "-"
+
+    /** The marker a record written with a season field starts with. */
+    private const val V2 = "v2|"
+
+    internal fun decode(raw: String): List<Entry> {
         if (raw.isBlank()) return emptyList()
         return raw.split('\n').mapNotNull { line ->
-            val parts = line.split('|', limit = 5)
-            if (parts.size < 5) return@mapNotNull null
-            val trackerId = parts[0].toLongOrNull() ?: return@mapNotNull null
-            val remoteId = parts[1].toLongOrNull() ?: return@mapNotNull null
+            val body = line.removePrefix(V2)
+            if (!line.startsWith(V2)) {
+                // An old record: five fields and no season field at all, so none is read out of it.
+                // The title is everything after the fourth separator - a title can hold a '|', and
+                // guessing a season from the first segment of one fabricated a season for any title
+                // that began with a small number.
+                val parts = line.split('|', limit = 5)
+                if (parts.size < 5) return@mapNotNull null
+                val trackerId = parts[0].toLongOrNull() ?: return@mapNotNull null
+                val remoteId = parts[1].toLongOrNull() ?: return@mapNotNull null
+                if (remoteId <= 0L) return@mapNotNull null
+                return@mapNotNull Entry(
+                    trackerId = trackerId,
+                    remoteId = remoteId,
+                    totalEpisodes = parts[2].toLongOrNull() ?: 0L,
+                    lastEpisodeSeen = parts[3].toDoubleOrNull() ?: 0.0,
+                    title = parts[4],
+                )
+            }
+            // A versioned record: the season is either "-" or a plain number, and the title is
+            // everything after it, joined back rather than guessed at.
+            val fields = body.split('|', limit = 6)
+            if (fields.size < 5) return@mapNotNull null
+            val trackerId = fields[0].toLongOrNull() ?: return@mapNotNull null
+            val remoteId = fields[1].toLongOrNull() ?: return@mapNotNull null
             if (remoteId <= 0L) return@mapNotNull null
+            val season = fields[4].takeIf { it != NO_SEASON }?.toIntOrNull()?.takeIf { it in 1..99 }
             Entry(
                 trackerId = trackerId,
                 remoteId = remoteId,
-                totalEpisodes = parts[2].toLongOrNull() ?: 0L,
-                lastEpisodeSeen = parts[3].toDoubleOrNull() ?: 0.0,
-                title = parts[4],
+                totalEpisodes = fields[2].toLongOrNull() ?: 0L,
+                lastEpisodeSeen = fields[3].toDoubleOrNull() ?: 0.0,
+                title = fields.getOrNull(5) ?: "",
+                season = season,
             )
         }
     }

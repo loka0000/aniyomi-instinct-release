@@ -3746,11 +3746,15 @@ class PlayerViewModel @JvmOverloads constructor(
         val engine = playerEngine ?: return null
         val state = engine.state.value
         val position = if (engine.type == PlayerEngineType.MPV) {
-            ((activity.player.timePos ?: 0) * 1000L).takeIf { it > 0L } ?: state.positionMs
+            // The view the engine itself reads, so a save at the moment of a drag is not the last
+            // polled value; zero from it is a real position - he dragged to the very start.
+            (activity.player.timePos?.let { it * 1000L }) ?: state.positionMs
         } else {
             state.positionMs
         }
-        return position.takeIf { it > 0L }
+        // Nothing loaded and nothing played: that is what unknown looks like, not a position of zero.
+        if (!state.isReady && position <= 0L) return null
+        return position
     }
 
     /** The length the engine knows right now, in milliseconds, or null when it has none. */

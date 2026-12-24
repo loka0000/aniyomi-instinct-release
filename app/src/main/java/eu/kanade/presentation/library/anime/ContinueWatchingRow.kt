@@ -161,6 +161,8 @@ fun ContinueWatchingRow(
     // tab was rebuilt. Folding the strip is not a reason to ask the history again, so this is tied
     // to the screen coming back rather than to a recomposition.
     var items by remember { mutableStateOf<List<ContinueWatchingItem>?>(null) }
+    // Whether the last read failed, so the strip can say so instead of drawing an empty box.
+    var loadFailed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         scope.launch {
@@ -168,7 +170,12 @@ fun ContinueWatchingRow(
             // strip - it takes the library down with it. The reads behind it already answer empty
             // when they fail, but the history flow's first() is a database call like any other, and
             // a strip that cannot be read is not a reason to lose the screen.
-            runCatching { loadContinueWatching(progressThreshold) }.onSuccess { items = it }
+            runCatching { loadContinueWatching(progressThreshold) }
+                .onSuccess {
+                    items = it
+                    loadFailed = false
+                }
+                .onFailure { loadFailed = true }
         }
     }
 
@@ -185,6 +192,18 @@ fun ContinueWatchingRow(
     // Taken out one by one until none is left, the strip goes with them instead of staying as an
     // empty box. While the history is still being read there is nothing to decide yet, so the line
     // stays.
+    // A read that failed is not an empty row: the titled box with no cards under it read as «nothing
+    // to continue», which is a claim about his library that is not true.
+    if (knownItems == null && loadFailed) {
+        Text(
+            text = stringResource(AYMR.strings.continue_watching_load_failed),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        return
+    }
+
     if (knownItems != null && shown.isEmpty()) return
 
     // The strip is a section of its own: a block with its own edges, so it reads as separate from

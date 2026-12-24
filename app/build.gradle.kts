@@ -16,13 +16,21 @@ shortcutHelper.setFilePath("./shortcuts.xml")
 android {
     namespace = "eu.kanade.tachiyomi"
 
+    testOptions {
+        unitTests {
+            // The screenshot test draws the app's own composables, so Robolectric has to see the
+            // app's resources.
+            isIncludeAndroidResources = true
+        }
+    }
+
     defaultConfig {
         applicationId = "xyz.jmir.tachiyomi.mi"
 
         // Must stay above every earlier private build (custom9 was 140, so custom21 is around 152):
         // a lower number cannot install over the version already on the phone.
-        versionCode = 184
-        versionName = "1.9.14"
+        versionCode = 185
+        versionName = "1.9.15"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getGitSha()}\"")
@@ -305,6 +313,21 @@ dependencies {
 
     testImplementation(kotlinx.coroutines.test)
 
+    // Screenshots of the real composables, rendered on the JVM: test only, nothing in the app.
+    // Roborazzi draws the composables and Robolectric supplies the Android runtime they need, in
+    // native graphics mode so what comes out is a real picture and not an empty frame.
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.26.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.26.0")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4:1.7.6")
+    debugImplementation("androidx.compose.ui:ui-test-manifest:1.7.6")
+    // The build runs every Test task on the JUnit Platform (buildSrc ProjectExtensions.configureTest
+    // calls useJUnitPlatform()), and a Robolectric test is a JUnit 4 test: without the vintage
+    // engine the platform discovers none of them, which is why the debug task found no tests while
+    // the release variant's JUnit 5 tests ran.
+    testRuntimeOnly("org.junit.vintage:junit-vintage-engine:5.11.4")
+
     // Media3 (ExoPlayer) playback engine
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
@@ -340,6 +363,19 @@ androidComponents {
         // Only excluding in standard flavor because this breaks
         // Layout Inspector's Compose tree
         it.packaging.resources.excludes.add("META-INF/*.version")
+    }
+}
+
+// Roborazzi's record mode is read by the test JVM as a system property. The Gradle property
+// (-Proborazzi.test.record) only reaches it through Roborazzi's own Gradle plugin, which this tree
+// does not apply, so the property is set on the test tasks directly: either variant records.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("roborazzi.test.record", "true")
+    // A failure that prints one line is a failure that has to be guessed at: the whole stack names
+    // the .so, the codec or the resource that could not be loaded.
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStackTraces = true
     }
 }
 

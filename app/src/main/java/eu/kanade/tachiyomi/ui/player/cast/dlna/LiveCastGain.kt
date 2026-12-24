@@ -209,6 +209,9 @@ object LiveCastGain {
             // never taken is deleted by whoever drops it. This runs on the caller's thread, so every
             // caller is on IO: the folder can hold a whole episode.
             if (deleteFiles) runCatching { dir.deleteRecursively() }
+            // The gain stage's decoder and encoder belong to this stream, not to a segment: they go
+            // with it, and the next cast builds its own pair.
+            DlnaAudioGain.releaseStage()
         }
 
         fun segment(index: Int): File = File(dir, "seg$index.ts")
@@ -770,6 +773,11 @@ object LiveCastGain {
         private var lastWrittenUs = -1L
         private var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
+        /** What the decoder answers with, which is what the encoder is built at. */
+        private var outputRate = 0
+        private var outputChannels = 0
+        private var bitrate = DEFAULT_BITRATE
+
         /** Runs the encoder until it names its format, which the muxer has to be told before it starts. */
         fun start(extractor: MediaExtractor): MediaFormat {
             source = extractor
@@ -783,26 +791,16 @@ object LiveCastGain {
             decode.configure(format, null, null, 0)
             decode.start()
 
-            val sampleRate = format.getIntOrZero(MediaFormat.KEY_SAMPLE_RATE).takeIf { it > 0 } ?: 44_100
-            val channels = format.getIntOrZero(MediaFormat.KEY_CHANNEL_COUNT).takeIf { it > 0 } ?: 2
-            val bitrate = (format.getIntOrZero(MediaFormat.KEY_BIT_RATE).takeIf { it > 0 } ?: DEFAULT_BITRATE)
+            bitrate = (format.getIntOrZero(MediaFormat.KEY_BIT_RATE).takeIf { it > 0 } ?: DEFAULT_BITRATE)
                 .coerceAtMost(MAX_BITRATE)
-            val encode = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            encoder = encode
-            encode.configure(
-                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
-                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                },
-                null,
-                null,
-                MediaCodec.CONFIGURE_FLAG_ENCODE,
-            )
-            encode.start()
 
+            // The encoder is not built here. It is built from what the decoder answers, because an
+            // HE-AAC stream names half its real rate in the container and the decoder then hands back
+            // twice the samples per frame at twice the rate: built from the header, the encoder took
+            // those samples at the wrong rate and the set played the sound at half speed with the
+            // timeline intact. It is the same fault the segment stage had, in the path a single file
+            // takes - and it was fixed there and not carried here.
+            //
             // A few frames of sound are run through before the muxer starts, so its own format is
             // known: it is the encoder that decides the sample rate and the profile of the output.
             // Bounded, not open: a track that yields no samples never gives the encoder an input, so
@@ -814,13 +812,53 @@ object LiveCastGain {
                 if (System.currentTimeMillis() > formatDeadline) {
                     error("the encoder named no format in ${FORMAT_TIMEOUT_MS / 1000}s")
                 }
+                // The decoder's first answer builds the encoder, so there is one to drain after it.
                 pumpDecoder(extractor)
+                val encode = encoder ?: continue
                 val index = encode.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     return encode.outputFormat
                 }
                 if (index >= 0) encode.releaseOutputBuffer(index, false)
             }
+        }
+
+        /**
+         * Builds the encoder at the rate and the channels the decoder actually answers with.
+         *
+         * The first answer builds it, and that answer always comes before any output buffer does, so
+         * no sample is ever fed to an encoder that does not exist yet. A later answer that names a
+         * different rate means the stream changed shape under the timeline already written: that file
+         * goes out untouched rather than resampled, which is the caller's own fallback to the copy.
+         */
+        private fun configureEncoder(output: MediaFormat?) {
+            val answer = output ?: return
+            val rate = answer.getIntOrZero(MediaFormat.KEY_SAMPLE_RATE)
+            if (rate <= 0) return
+            val channelCount = answer.getIntOrZero(MediaFormat.KEY_CHANNEL_COUNT).takeIf { it > 0 } ?: 2
+            if (encoder != null) {
+                if (rate != outputRate || channelCount != outputChannels) {
+                    error("the decoder's output changed rate mid-stream")
+                }
+                return
+            }
+            val encode = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            encoder = encode
+            encode.configure(
+                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channelCount).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                },
+                null,
+                null,
+                MediaCodec.CONFIGURE_FLAG_ENCODE,
+            )
+            encode.start()
+            outputRate = rate
+            outputChannels = channelCount
         }
 
         /** Feeds the decoder from the file and hands its output to the encoder. */
@@ -848,6 +886,7 @@ object LiveCastGain {
                     // for 16 bit answers in float, and float bytes read as shorts are noise at the
                     // right time. Float is converted below; anything else stops the stream rather
                     // than being sent to the set.
+                    configureEncoder(decode.outputFormat)
                     pcmEncoding = pcmEncodingOf(decode.outputFormat)
                     if (pcmEncoding != AudioFormat.ENCODING_PCM_16BIT &&
                         pcmEncoding != AudioFormat.ENCODING_PCM_FLOAT
@@ -1089,10 +1128,3 @@ object LiveCastGain {
  * Asking for 16 bit in the configure format is a request, not a guarantee: a decoder is free to
  * answer in float, and float bytes read as shorts are noise at the right time.
  */
-private fun pcmEncodingOf(format: MediaFormat?): Int {
-    if (format == null || !format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-        return AudioFormat.ENCODING_PCM_16BIT
-    }
-    return runCatching { format.getInteger(MediaFormat.KEY_PCM_ENCODING) }
-        .getOrDefault(AudioFormat.ENCODING_PCM_16BIT)
-}

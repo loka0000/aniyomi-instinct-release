@@ -28,6 +28,7 @@ import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadProvider
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.track.anime.AnimeLinkAll
 import eu.kanade.tachiyomi.extension.anime.AnimeExtensionManager
 import eu.kanade.tachiyomi.extension.manga.MangaExtensionManager
 import eu.kanade.tachiyomi.network.JavaScriptEngine
@@ -215,6 +216,9 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { AnimeDownloadCache(app) }
 
         addSingletonFactory { TrackerManager(app) }
+        // «اربط الكل»: one press that links every season of a series on every service. Registered
+        // beside the tracker manager it searches with.
+        addSingletonFactory { AnimeLinkAll(get(), get(), get(), get(), get()) }
         addSingletonFactory { DelayedAnimeTrackingStore(app) }
         addSingletonFactory { DelayedMangaTrackingStore(app) }
 
