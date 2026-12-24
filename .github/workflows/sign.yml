@@ -5,12 +5,23 @@ on:
       run_id:
         description: build run id holding the unsigned APKs
         required: true
+      version:
+        description: version name, for example 1.9.15
+        required: true
+      version_code:
+        description: version code, for example 185
+        required: true
 permissions:
   contents: write
   actions: read
 jobs:
   sign:
     runs-on: ubuntu-latest
+    env:
+      # The permanent Instinct signing certificate. A log line is not a gate, so this value is
+      # asserted on every signed file and the job fails when it does not match.
+      EXPECTED_CERT_SHA256: fa665fb3fa3bba81e431d7a9d75b47d5aa7743f20c6338c6bc435f4cd2f688aa
+      EXPECTED_APK_COUNT: '5'
     steps:
       - name: Sign the release APKs with the permanent key
         env:
@@ -19,12 +30,33 @@ jobs:
           KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.KEY_ALIAS }}
           RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
         run: |
           set -euo pipefail
+
+          # 1. Inputs. An empty version or version code is a refusal, not a default.
+          if [ -z "${RUN_ID:-}" ] || [ -z "${VERSION:-}" ] || [ -z "${VERSION_CODE:-}" ]; then
+            echo "::error::run_id, version and version_code are all required - refusing to sign"
+            exit 1
+          fi
           if [ -z "${KS_B64:-}" ] || [ -z "${KS_PASS:-}" ] || [ -z "${KS_ALIAS:-}" ]; then
             echo "::error::a signing secret is missing - refusing to sign"
             exit 1
           fi
+
+          # 2. The tag is derived from the build run itself, never typed in: a stale constant can no
+          # longer point a new build at an older release.
+          SHA="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.head_sha' 2>/dev/null || true)"
+          if [ -z "${SHA:-}" ] || [ "${SHA}" = "null" ]; then
+            echo "::error::could not read head_sha for build run $RUN_ID - refusing to sign"
+            exit 1
+          fi
+          SHORT="${SHA:0:7}"
+          TAG="v${VERSION}-${VERSION_CODE}-${SHORT}"
+          echo "build run $RUN_ID is commit $SHA"
+          echo "tag derived from it: $TAG"
+
           KS="$RUNNER_TEMP/signing.p12"
           trap 'rm -f "$KS"' EXIT
           printf '%s' "$KS_B64" | base64 -d > "$KS"
@@ -33,21 +65,46 @@ jobs:
           mkdir -p in out
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name apks --dir in
           ls -l in
+
+          # 3. Exactly five ABIs, or nothing is signed.
+          COUNT="$(find in -maxdepth 1 -name '*.apk' | wc -l)"
+          if [ "$COUNT" -ne "$EXPECTED_APK_COUNT" ]; then
+            echo "::error::expected $EXPECTED_APK_COUNT APKs in the build artifact, found $COUNT - refusing to sign"
+            exit 1
+          fi
+          echo "APK count: $COUNT"
+
           for f in in/*.apk; do
             b="$(basename "$f")"
             abi="${b#app-}"
             abi="${abi%-release-unsigned.apk}"
-            final="aniyomi-1.9.14-184-${abi}.apk"
+            final="aniyomi-${VERSION}-${VERSION_CODE}-${abi}.apk"
             "${BT}zipalign" -p -f 4 "$f" "out/aligned-$b"
             "${BT}apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
               --ks-pass env:KS_PASS --out "out/$final" "out/aligned-$b"
-            "${BT}apksigner" verify --print-certs "out/$final"
-            echo "signed: $final"
+
+            # 4. The certificate is an assertion: the full block is printed for the release report,
+            # and the job fails unless the fingerprint is the permanent key.
+            CERTS="$("${BT}apksigner" verify --print-certs "out/$final" 2>&1)"
+            printf '%s\n' "$CERTS"
+            if ! printf '%s' "$CERTS" | grep -qi "$EXPECTED_CERT_SHA256"; then
+              echo "::error::$final is not signed with the permanent Instinct certificate - refusing to upload"
+              exit 1
+            fi
+            echo "signed and verified: $final"
           done
           rm -f out/aligned-*.apk
           ls -l out
-          TAG="v1.9.14-184-58fcb0e"
+
+          OUT_COUNT="$(find out -maxdepth 1 -name 'aniyomi-*.apk' | wc -l)"
+          if [ "$OUT_COUNT" -ne "$EXPECTED_APK_COUNT" ]; then
+            echo "::error::expected $EXPECTED_APK_COUNT signed APKs, found $OUT_COUNT - refusing to upload"
+            exit 1
+          fi
+
+          # 5. A draft only. Publishing is the human check and is never done here.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "Aniyomi 1.9.14 (184) 58fcb0e - signed with the permanent Instinct key" --notes "Signed with CN=Aniyomi Instinct, O=loka0000, C=EG. Certificate SHA-256 FA:66:5F:B3:FA:3B:BA:81:E4:31:D7:A9:D7:5B:47:D5:AA:77:43:F2:0C:63:38:C6:BC:43:5F:4C:D2:F6:88:AA"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "Aniyomi ${VERSION} (${VERSION_CODE}) ${SHORT} - signed with the permanent Instinct key" --notes "Signed with CN=Aniyomi Instinct, O=loka0000, C=EG. Certificate SHA-256 FA:66:5F:B3:FA:3B:BA:81:E4:31:D7:A9:D7:5B:47:D5:AA:77:43:F2:0C:63:38:C6:BC:43:5F:4C:D2:F6:88:AA"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber out/aniyomi-*.apk
-          echo "uploaded:"; ls -l out/aniyomi-*.apk
+          echo "uploaded to draft $TAG:"; ls -l out/aniyomi-*.apk
+          echo "verification summary: run $RUN_ID, commit $SHA, tag $TAG, $OUT_COUNT APKs, every file certified $EXPECTED_CERT_SHA256"
